@@ -61,11 +61,20 @@ FAKE = """
 window.addEventListener('load', () => setTimeout(() => {
   const $ = id => document.getElementById(id);
   const STATE = 'S_TATE';
+  // Setting .value does not fire `input`, so the clear button would stay hidden
+  // in every screenshot and look broken. A real paste goes through the event.
+  const setUrl = v => { $('urlInput').value = v;
+    $('urlInput').dispatchEvent(new Event('input')); };
   if (STATE === 'settings') { $('settingsBtn').click(); return; }
   if (STATE === 'onboarding') { return; }
   if (STATE === 'focus') { document.querySelectorAll('#qualityChips .q-chip')[2].focus(); return; }
   if (STATE === 'botfix') {
-    $('urlInput').value = 'https://www.youtube.com/watch?v=BOTCHECK';
+    setUrl('https://www.youtube.com/watch?v=BOTCHECK');
+    $('analyzeBtn').click();
+    return;
+  }
+  if (STATE === 'search') {
+    setUrl('lofi beats');
     $('analyzeBtn').click();
     return;
   }
@@ -98,7 +107,7 @@ window.addEventListener('load', () => setTimeout(() => {
       .map((q,i) => `<span class="q-chip${i===0?' active':''}">${q}</span>`).join('');
     return;
   }
-  $('urlInput').value = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+  setUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   $('titleText').textContent = 'Rick Astley - Never Gonna Give You Up (Official Music Video)';
   $('channelText').textContent = 'Rick Astley';
   $('metaText').textContent = '3m 33s  ·  1.6B views  ·  18M likes';
@@ -169,6 +178,38 @@ def analyze_or_fake():
 
 
 server.app.view_functions["analyze"] = analyze_or_fake
+
+
+_real_search = server.app.view_functions["search"]
+
+
+def search_or_fake():
+    """Canned search results for one magic query.
+
+    The window's search path needs a screenshot too, and it makes a real network
+    call otherwise. Anything else goes to the real extractor untouched.
+    """
+    from flask import jsonify, request
+    query = str((request.json or {}).get("query") or "")
+    if not query.startswith("lofi"):
+        return _real_search()
+    rows = [
+        ("lofi hip hop radio - beats to relax/study to", "Lofi Girl", 8 * 3600),
+        ("lofi hip hop radio - beats to sleep/chill to", "Lofi Girl", 6 * 3600),
+        ("1 A.M Study Session - lofi hip hop mix", "Lofi Girl", 3600),
+        ("rainy day lofi - 30 minutes of calm beats", "Chillhop Music", 1800),
+        ("lofi beats to code to (no vocals)", "Ambition", 2400),
+        ("the best lofi mix for a long drive", "Nujabes Archive", 4200),
+    ]
+    return jsonify({"query": query, "results": [
+        {"id": f"FAKE{i:07d}", "url": f"https://www.youtube.com/watch?v=FAKE{i:07d}",
+         "title": title, "channel": channel, "duration": dur, "views": 1000000,
+         "live": i < 2}
+        for i, (title, channel, dur) in enumerate(rows, 1)
+    ]})
+
+
+server.app.view_functions["search"] = search_or_fake
 
 
 @server.app.route("/shot/<theme>")

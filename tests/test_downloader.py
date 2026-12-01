@@ -311,6 +311,32 @@ class LadderClassification(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, dl.StreamsUnavailable)
         self.assertIn("first", str(ctx.exception))
 
+    def test_an_html_oops_page_is_a_block(self):
+        # Measured on nmnjL26OBcY (2026-12-01): a throttled anonymous request
+        # gets YouTube's HTML error page instead of JSON. Unclassified it
+        # reached the user as markup labelled "YouTube error", with no offer of
+        # the one fix that works.
+        page = ('<!DOCTYPE html><html lang="es-419"><head><title>Oops</title>'
+                "</head><body>Something went wrong</body></html>")
+        with self.assertRaises(dl.StreamsUnavailable):
+            self._run(["ERROR: " + page] + ["ERROR: x"] * 10)
+
+
+class HtmlErrors(unittest.TestCase):
+    def test_recognises_a_page(self):
+        self.assertTrue(dl.looks_like_html_error("<!doctype html><html>Oops</html>"))
+        self.assertTrue(dl.looks_like_html_error("  <html lang=es>"))
+
+    def test_does_not_claim_ordinary_errors(self):
+        self.assertFalse(dl.looks_like_html_error("ERROR: HTTP Error 403: Forbidden"))
+        self.assertFalse(dl.looks_like_html_error("Requested format is not available"))
+        self.assertFalse(dl.looks_like_html_error(""))
+
+    def test_it_counts_as_a_missing_stream(self):
+        # One classification, so both the analyze path and the download ladder
+        # agree on what "blocked" means.
+        self.assertTrue(dl.looks_like_no_streams("<html><title>Oops</title></html>"))
+
 
 class ResolvePath(unittest.TestCase):
     def setUp(self):

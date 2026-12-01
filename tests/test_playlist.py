@@ -378,7 +378,7 @@ class QualityFallback(unittest.TestCase):
 
     def test_best_that_fell_back_is_named_after_what_it_is(self):
         d, path, files = self._download("Best")
-        self.assertEqual(d.downgrade, {"wanted": 2160, "got": 360})
+        self.assertEqual(d.downgrade, {"wanted": 2160, "got": 360, "rename": True})
         self.assertEqual(files, ["Clip [360p].mp4"])
         self.assertTrue(path.endswith("Clip [360p].mp4"))
 
@@ -390,6 +390,21 @@ class QualityFallback(unittest.TestCase):
         d, _, files = self._download("Best", first_height=0, got=2160)
         self.assertIsNone(d.downgrade)
         self.assertEqual(files, ["Clip.mp4"])
+
+    def test_a_cap_the_video_never_had_is_reported_but_not_renamed(self):
+        # Asked 720p, got 360p, and no rung ever tried anything taller: the
+        # video simply has no 720p. Renaming here would leave the asked-for name
+        # free on every run, so a playlist batch would refetch it every time.
+        d, _, files = self._download("720p", first_height=0, got=360)
+        self.assertEqual(d.downgrade["wanted"], 720)
+        self.assertEqual(d.downgrade["got"], 360)
+        self.assertFalse(d.downgrade["rename"])
+        self.assertEqual(files, ["Clip [720p].mp4"])
+
+    def test_a_cut_off_stream_is_still_renamed(self):
+        d, _, files = self._download("1080p", first_height=1080, got=360)
+        self.assertTrue(d.downgrade["rename"])
+        self.assertEqual(files, ["Clip [360p].mp4"])
 
 
 class BatchRun(_Base):

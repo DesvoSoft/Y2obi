@@ -3,8 +3,6 @@ import sys
 import os
 import datetime
 import faulthandler
-import tkinter as tk
-from tkinter import messagebox
 import threading
 import shutil
 import urllib.request
@@ -16,6 +14,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 DESKTOP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "desktop")
 WEBVIEW2_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+
+# Flags the window's parser does not accept, so seeing one first can only mean
+# the CLI. Used to route `Y2obi --json download ...` without making `--log FILE`
+# ambiguous.
+CLI_ONLY_FLAGS = ("--json", "--url", "--token", "--session-file")
 
 
 def _webview2_installed():
@@ -200,6 +203,11 @@ class Api:
 
 class FFmpegSplash:
     def __init__(self):
+        # Imported here, not at module scope: `Y2obi download ...` and
+        # `Y2obi mcp` never open a window, and a Python without Tk (or a
+        # headless machine) must still be able to run them.
+        import tkinter as tk
+
         self.root = tk.Tk()
         self.root.title("Y2obi")
         self.root.geometry("420x160")
@@ -350,6 +358,20 @@ def _boot_server(splash, ffmpeg_path):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # One exe, two faces. `Y2obi download ...` is the CLI; anything else is the
+    # window. Dispatch happens before the stall watchdog and before argparse
+    # because neither has anything to do with a terminal command, and because
+    # the CLI must work on a machine with no Tk and no WebView2.
+    #
+    # The verb has to come first (`--log FILE` makes scanning for a later token
+    # ambiguous), except for the flags only the CLI understands: the window's
+    # parser would reject `--json` anyway, so there is nothing to disambiguate.
+    from app.cli import VERBS
+    if argv and (argv[0] in VERBS or argv[0] in CLI_ONLY_FLAGS):
+        from app.cli import main as cli_main
+        return cli_main(argv)
+
     args = _parse_args(argv)
     _arm_stall_watchdog()
     if args.signin:
@@ -439,6 +461,7 @@ def main(argv=None):
             "Install the Microsoft Edge WebView2 runtime manually, "
             "then start Y2obi again."
         )
+        from tkinter import messagebox
         messagebox.showerror(
             f"{stage} Error",
             f"Could not set up {stage}:" + chr(10) + result["error"] + chr(10) * 2 + hint,
@@ -522,4 +545,4 @@ def _relaunch_in_venv():
 
 if __name__ == "__main__":
     _relaunch_in_venv()
-    main()
+    sys.exit(main())

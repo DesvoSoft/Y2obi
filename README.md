@@ -58,6 +58,9 @@ Getting past the warning:
 - YouTube video in MP4 or WebM, up to 4K
 - MP3 audio at 320 kbps
 - Quality selector: Best / 2160p / 1440p / 1080p / 720p / 480p / 360p
+- **Search inside the app**: type what you are looking for instead of finding
+  the link yourself, tick the videos you want and download or transcribe them as
+  a batch
 - Whole playlists and channels, see [Playlists](#playlists)
 - Trim a download to a time range (`1:30` to `4:05`)
 - Progress with speed and ETA, and it skips files you already downloaded
@@ -77,6 +80,7 @@ Getting past the warning:
 
 **The app itself**
 - One `.exe`. No installer, no admin rights, no Python or FFmpeg to install
+- A command line and an MCP server for agents, driving the same engine as the window — see [From a terminal, and from agents](#from-a-terminal-and-from-agents)
 - Three colour families in light or dark, and a settings panel for models, processing device, YouTube sign-in and storage
 - Tells you when a new release is out (one request to GitHub a day, can be turned off in **Settings → Updates**). Nothing is ever downloaded or installed on its own
 - Glassmorphism UI built on [Vitra CSS](https://vitracss.com)
@@ -160,6 +164,92 @@ finishes in seconds instead of minutes. Results land in
 
 The file is read straight off disk by the local ffmpeg. Nothing is uploaded and
 nothing is copied anywhere first.
+
+---
+
+## From a terminal, and from agents
+
+The same exe has a command line and an MCP server. They are not a second
+implementation: every command drives the same local API the window drives, so a
+fix lands in one place.
+
+Search is deliberately **not** one of them. Finding the video is what an agent's
+own search and browsing are for; the app's search box exists for the person in
+the window, who then has the URL in front of them anyway.
+
+```powershell
+Y2obi download "https://youtu.be/..." -f mp3 -q Best
+Y2obi download "https://youtu.be/..." --clip 1:30-4:00
+Y2obi transcribe "https://youtu.be/..." -m small -l es
+Y2obi transcribe .\meeting.mkv            # a local file, offline
+Y2obi convert .\video.mkv -f mp4 --height 720
+Y2obi playlist "https://youtube.com/playlist?list=..." --transcribe --ids 1,3,5
+Y2obi analyze "https://youtu.be/..."      # metadata, before downloading anything
+Y2obi status <task_id> --wait
+Y2obi cancel <task_id>
+Y2obi models --download small
+Y2obi config --set model=small --set lang=es
+Y2obi doctor                              # which binaries resolved, and where
+```
+
+Add `--json` to any command for a machine-readable result on stdout; progress
+always goes to stderr, so `Y2obi download URL --json | ConvertFrom-Json` works
+while the bar is still drawing. `--no-wait` prints the task id and returns.
+
+Exit codes: `0` ok, `1` error, `2` usage, `3` another job is running, `4`
+YouTube wants a signed-in session, `130` cancelled.
+
+> **One quirk of the exe, and what to do about it.** `Y2obi.exe` is built as a
+> GUI binary so the window has no console behind it. cmd and PowerShell
+> therefore do not *wait* for it: it prints to the console and the prompt comes
+> back immediately, and a `>` redirect can lose the output entirely. When
+> something else has to read the result or the exit code, launch it with
+> explicit handles — `Start-Process -Wait -RedirectStandardOutput`, or a
+> `subprocess` call from any language — or run `python main.py` from source.
+> Agents should use the MCP server below, which is unaffected.
+
+### MCP
+
+`Y2obi mcp` speaks MCP over stdio, so any agent host can drive it. Register it
+once — for Claude Desktop, Cursor, opencode, or anything else that reads an MCP
+config:
+
+```json
+{
+  "mcpServers": {
+    "y2obi": {
+      "command": "C:\\Program Files\\Y2obi\\Y2obi.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Tools: `y2obi_analyze`, `y2obi_download`, `y2obi_transcribe`, `y2obi_convert`,
+`y2obi_task`, `y2obi_wait`, `y2obi_cancel`, `y2obi_models`, `y2obi_config`,
+`y2obi_diagnostics`.
+
+Jobs are asynchronous on purpose. A download takes minutes and an MCP call that
+blocks for minutes reads as a hung server, so the job tools return a `task_id`
+immediately and `y2obi_wait` is the one that follows it (bounded, so it always
+answers). Only one media job runs at a time; a second one comes back with the
+busy task id instead of queueing silently.
+
+### One engine, several terminals
+
+`Y2obi serve` runs the engine headless and leaves its port and token in
+`%APPDATA%\Y2obi\session.json`. After that, every other command attaches to it
+instead of starting its own — which is also what keeps the one-job-at-a-time
+rule meaningful across windows:
+
+```powershell
+Y2obi serve                                  # terminal 1
+Y2obi transcribe "https://youtu.be/..." -m small   # terminal 2, same engine
+Y2obi status <task_id> --wait
+```
+
+If no server is running, a one-shot command starts a temporary engine, does its
+work and exits. Nothing is left listening.
 
 ---
 
@@ -293,7 +383,8 @@ simply greyed out.
 
 Before a release, drive the built exe end to end. It launches `dist/Y2obi.exe`
 in a throwaway profile and checks the API, the bundled binaries, a real
-conversion and the log:
+conversion, the log, `Y2obi doctor` over a pipe and an MCP round trip over real
+pipes — the last two are the ones that cannot be checked from source:
 
 ```
 python tools/qa_exe.py
@@ -314,6 +405,7 @@ on every `v*` tag push, from the same pinned binaries.
 | YouTube challenge solver | deno (bundled) + yt-dlp-ejs |
 | Backend | Flask 3 (local, embedded) |
 | Frontend | Vitra CSS + pywebview |
+| Terminal and agents | `Y2obi <verb>` CLI and an MCP server over stdio, both on the same local API |
 | Build | PyInstaller |
 
 ---
@@ -323,10 +415,13 @@ on every `v*` tag push, from the same pinned binaries.
 ```
 Y2obi/
 ├── app/
-│   ├── downloader.py     # yt-dlp wrapper: video, audio, playlists, cookies, progress
+│   ├── downloader.py     # yt-dlp wrapper: video, audio, playlists, search, cookies, progress
 │   ├── converter.py      # ffmpeg wrapper for local files: probe, mp3/mp4, cancel
 │   ├── transcriber.py    # whisper.cpp wrapper: models, chunking, txt/srt output
 │   ├── server.py         # Flask app, the API the window talks to
+│   ├── client.py         # the HTTP client the CLI and MCP use; in-process or attached
+│   ├── cli.py            # `Y2obi <verb>`: download, transcribe, convert, serve, mcp, doctor
+│   ├── mcp.py            # MCP server over stdio (JSON-RPC, ten tools)
 │   ├── binaries.py       # finds ffmpeg, whisper and deno (bundled first, then PATH)
 │   ├── cleanup.py        # clears leftovers from interrupted runs
 │   ├── diagnostics.py    # the always-on log, token scrubbing
@@ -343,7 +438,7 @@ Y2obi/
 │   ├── verify_whisper.py # checks the CPU and GPU backends still agree
 │   └── vtscan.py         # what VirusTotal's engines say about a build
 ├── tests/                # unittest suite: python -m unittest discover tests
-├── main.py               # entry point: WebView2 check, ffmpeg, launch
+├── main.py               # entry point: WebView2 check, ffmpeg, launch, CLI dispatch
 ├── run.bat               # one-click setup and launch when running from source
 ├── build.spec            # PyInstaller config
 ├── version_info.txt      # exe file/product metadata

@@ -665,6 +665,61 @@ class AuthErrorSurfacing(unittest.TestCase):
             self.assertIn("needs_close", b)
 
 
+class SearchRoute(unittest.TestCase):
+    """Search is a window affordance -- the agent is expected to bring its own
+    link -- so what matters here is that the route is shaped like the rest: one
+    object, and the same needs_cookies answer as analyze."""
+
+    def setUp(self):
+        self._saved = srv._session_token
+        srv._session_token = None
+        self.c = srv.app.test_client()
+
+    def tearDown(self):
+        srv._session_token = self._saved
+
+    def test_the_query_is_required(self):
+        self.assertEqual(self.c.post("/api/search", json={"query": "  "}).status_code, 400)
+
+    def test_a_bad_limit_is_refused(self):
+        r = self.c.post("/api/search", json={"query": "x", "limit": "many"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_results_come_back_with_ids(self):
+        real = srv._make_dl
+
+        class _Fake:
+            def search(self, query, limit):
+                return [{"id": "aaaaaaaaaaa", "title": "one", "duration": 90}]
+
+        srv._make_dl = lambda: _Fake()
+        try:
+            r = self.c.post("/api/search", json={"query": "lofi", "limit": 3})
+        finally:
+            srv._make_dl = real
+        self.assertEqual(r.status_code, 200)
+        body = r.get_json()
+        self.assertEqual(body["query"], "lofi")
+        self.assertEqual(body["results"][0]["id"], "aaaaaaaaaaa")
+
+    def test_a_block_offers_the_session_fix(self):
+        from app import downloader as dl
+        real_dl, real_refresh = srv._make_dl, srv._refresh_cookies
+
+        class _Blocked:
+            def search(self, query, limit):
+                raise dl.AuthRequired("YouTube wants to confirm you are signed in.")
+
+        srv._make_dl = lambda: _Blocked()
+        srv._refresh_cookies = lambda: False
+        try:
+            r = self.c.post("/api/search", json={"query": "x"})
+        finally:
+            srv._make_dl, srv._refresh_cookies = real_dl, real_refresh
+        self.assertEqual(r.status_code, 400)
+        self.assertTrue(r.get_json()["needs_cookies"])
+
+
 class SessionSelfHealing(unittest.TestCase):
     """Sessions expire. The user approved a browser once; they should not have
     to repeat the ritual every time YouTube decides the cookies are stale."""

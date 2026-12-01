@@ -90,6 +90,31 @@ class Labels(unittest.TestCase):
             self.assertNotIn(ch, clip_label((750, 1125)))
 
 
+class TranscriptionTemplate(unittest.TestCase):
+    """The transcript is named after the audio file, so the audio has to carry
+    the range too. Without it, transcribing 0:05-0:25 of a video overwrote the
+    full transcript of that video with a twenty-second one."""
+
+    def _template(self, clip):
+        from app.downloader import Downloader
+        d = Downloader("ffmpeg")
+        seen = {}
+
+        def fake_run(url, template, fmt_opts, **kw):
+            seen["template"] = template
+            return "out"
+
+        d._run_download = fake_run
+        d.download_audio_raw("u", "outdir", clip)
+        return seen["template"]
+
+    def test_a_clip_is_in_the_audio_name(self):
+        self.assertIn("[1m30s-2m00s]", self._template((90, 120)))
+
+    def test_no_clip_is_unchanged(self):
+        self.assertNotIn("[", self._template(None))
+
+
 class Route(unittest.TestCase):
     def setUp(self):
         self.c = srv.app.test_client()

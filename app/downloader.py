@@ -193,9 +193,68 @@ TRUNCATED_MSG = "YouTube stream was cut short"
 _TRUNCATED_RATIO = 0.5
 
 
+def looks_like_html_error(text):
+    """True when the "error" is a web page rather than a yt-dlp message.
+
+    A throttled anonymous request sometimes gets YouTube's HTML "Oops" page
+    back instead of JSON, and yt-dlp forwards the body verbatim. Measured
+    2026-12-01 on nmnjL26OBcY: android_vr returned that page for a few minutes
+    and then served 31 formats again, so this is the same throttling as
+    "Requested format is not available" arriving one step earlier -- not a
+    broken extractor, and not something a retry can fix on its own.
+
+    Classifying it matters: unclassified it reached the user as a couple of
+    kilobytes of markup under the label "YouTube error", and neither the page
+    nor the CLI ever offered the one thing that helps, which is a session.
+    """
+    head = str(text).lstrip()[:200].lower()
+    return head.startswith("<") or "<html" in head or "<!doctype" in head
+
+
 def looks_like_no_streams(text):
+    if looks_like_html_error(text):
+        return True
     low = str(text).lower()
     return any(m in low for m in _EMPTY_MARKERS)
+
+
+class _LogOnlyLogger:
+    """yt-dlp's own messages, routed to the app log instead of the console.
+
+    `quiet: True` does not stop yt-dlp printing: a failed player client still
+    emits "ERROR: unable to download video data: HTTP Error 403", and the
+    progress line redraws whatever `noprogress` says. Inside the windowed app
+    that went nowhere; on a terminal it lands on top of the progress bar and
+    buries the one line the user needs.
+
+    Nothing is lost: the exception carries the reason, and everything else is
+    appended to the log. `[debug]` lines are dropped -- they are dumps, not
+    messages.
+    """
+
+    def debug(self, msg):
+        if not str(msg).startswith("[debug] "):
+            _log_line(msg)
+
+    def info(self, msg):
+        _log_line(msg)
+
+    def warning(self, msg):
+        _log_line(msg)
+
+    def error(self, msg):
+        _log_line(msg)
+
+
+def _log_line(msg):
+    # Imported here: app.diagnostics is a leaf module, but downloader is
+    # imported by it in some test paths and a cycle would be silent until the
+    # first download.
+    from app import diagnostics
+    diagnostics.write(msg)
+
+
+_QUIET_LOGGER = _LogOnlyLogger()
 
 
 # Where each browser keeps its profile, used to offer only browsers that are
@@ -518,6 +577,14 @@ class Downloader:
             self._apply_cookies_file_only(opts)
         if self.deno:
             opts['js_runtimes'] = {'deno': {'path': self.deno}}
+        # `quiet` alone does not silence yt-dlp: a failed rung still prints its
+        # "ERROR: ..." line and the progress line keeps redrawing. In the
+        # windowed app that went nowhere; on a terminal it lands on top of the
+        # progress bar the CLI draws and buries the one line that matters. The
+        # text is not lost -- the exception carries it, and the logger puts
+        # whatever else there is in the log file.
+        opts['noprogress'] = True
+        opts['logger'] = _QUIET_LOGGER
         return opts
 
     def get_info(self, url):
@@ -641,6 +708,63 @@ class Downloader:
             "entries": entries,
         }
 
+    def search(self, query, limit=10):
+        """YouTube search: video ids and titles, no player requests.
+
+        `ytsearchN:` is a flat extraction, so ten results cost one page load
+        instead of ten player fetches. It is what makes "find videos about X and
+        transcribe the top five" a single command rather than a manual hunt.
+
+        Search results do not go through the player-client ladder: there is no
+        player response involved, only the results page. A block here is still
+        the same block, so it is classified the same way.
+        """
+        limit = max(1, min(int(limit or 10), 50))
+        opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'socket_timeout': 15,
+            'retries': 1,
+            'extractor_retries': 1,
+            'extract_flat': True,
+            'noplaylist': True,
+            'noprogress': True,
+            'logger': _QUIET_LOGGER,
+        }
+        self._apply_cookies_file_only(opts)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        except yt_dlp.utils.DownloadError as e:
+            if looks_like_auth_error(e):
+                raise AuthRequired(
+                    "YouTube wants to confirm you are signed in before it will "
+                    "search."
+                ) from e
+            if looks_like_no_streams(e):
+                raise StreamsUnavailable(
+                    "YouTube did not return search results. That usually means it "
+                    "is throttling requests that are not signed in."
+                ) from e
+            raise DownloadError(f"Search failed: {e}") from e
+        except Exception as e:
+            raise DownloadError(f"Unexpected error: {e}\n\n{traceback.format_exc()}") from e
+
+        results = []
+        for entry in (info or {}).get("entries") or []:
+            if not entry or not is_video_id(entry.get("id")):
+                continue
+            results.append({
+                "id": entry["id"],
+                "url": f"https://www.youtube.com/watch?v={entry['id']}",
+                "title": str(entry.get("title") or entry["id"]),
+                "channel": entry.get("channel") or entry.get("uploader") or "",
+                "duration": int(entry["duration"]) if entry.get("duration") else None,
+                "views": entry.get("view_count"),
+                "live": bool(entry.get("is_live")),
+            })
+        return results
+
     def _ffmpeg_dir(self):
         loc = self.ffmpeg_path
         if loc and os.path.isfile(loc):
@@ -702,11 +826,17 @@ class Downloader:
             'force_keyframes_at_cuts': True,
         }
 
-    def _run_download(self, url, template, fmt_opts, what="download"):
+    def _run_download(self, url, template, fmt_opts, what="download",
+                      wanted_height=None):
         """Download `url` into `template`, walking PLAYER_CLIENTS on failure.
 
         Every format goes through here: the four callers only differ in the
         format selector and the postprocessors they add.
+
+        `wanted_height` is the cap the caller asked for, when it asked for one.
+        It is what lets a 720p request that came back 360p be reported as such:
+        the ladder alone cannot see it, because no rung ever tried anything
+        taller.
         """
         self._cancel = False
         self._clipping = 'download_ranges' in fmt_opts
@@ -748,8 +878,17 @@ class Downloader:
                 # download, but not the one asked for, and saying nothing made
                 # it look like "Best" meant 360p.
                 got = (info or {}).get('height') or 0
-                if attempted and got and got < attempted:
-                    self.downgrade = {"wanted": attempted, "got": got}
+                wanted = max(attempted, wanted_height or 0)
+                if wanted and got and got < wanted:
+                    self.downgrade = {
+                        "wanted": wanted, "got": got,
+                        # Rename only when a taller rung was actually in flight.
+                        # A video whose maximum really is 360p would otherwise be
+                        # renamed on every run, and would never count as already
+                        # downloaded -- a playlist batch would fetch it again
+                        # every time.
+                        "rename": bool(attempted and got < attempted),
+                    }
                 return path
             # Extraction worked, so another client will not help.
             raise DownloadError(f"No file — {what} did not produce output")
@@ -774,7 +913,7 @@ class Downloader:
         says what it is, and leaves the asked-for name free so the next
         attempt (or a playlist rerun) fetches the real thing.
         """
-        if not self.downgrade:
+        if not self.downgrade or not self.downgrade.get("rename", True):
             return path
         tag = f" [{self.downgrade['got']}p]"
         folder, name = os.path.split(path)
@@ -798,16 +937,17 @@ class Downloader:
             'format_sort': fmt_sort,
             'merge_output_format': 'mp4',
             **self._clip_opts(clip),
-        }), qlabel)
+        }, wanted_height=max_h), qlabel)
 
     def download_webm(self, url, output_dir, quality="Best", clip=None, name=None):
         qlabel = f" [{quality}]" if quality != "Best" else ""
         template = os.path.join(output_dir, f"{_name_tmpl(name)}{qlabel}{clip_label(clip)}.%(ext)s")
+        max_h, _ = QUALITY_MAP.get(quality, (None, None))
         return self._label_downgrade(self._run_download(url, template, {
             'format': QUALITY_MAP_WEBM.get(quality, QUALITY_MAP_WEBM["Best"]),
             'merge_output_format': 'webm',
             **self._clip_opts(clip),
-        }), qlabel)
+        }, wanted_height=max_h), qlabel)
 
     def download_mp3(self, url, output_dir, clip=None, name=None):
         template = os.path.join(output_dir, f"{_name_tmpl(name)}{clip_label(clip)}.%(ext)s")
@@ -828,8 +968,13 @@ class Downloader:
         Deliberately not download_mp3(): transcription decodes to 16 kHz mono
         WAV anyway, so encoding to 320 kbps mp3 in between is minutes of
         wasted ffmpeg time on a long video and loses quality twice.
+
+        The range is in the name for the same reason download_mp3 puts it there:
+        the transcript is named after this file, and without it transcribing
+        0:05-0:25 of a video would overwrite the full transcript of the same
+        video with a 20-second one.
         """
-        template = os.path.join(output_dir, "%(title)s.%(ext)s")
+        template = os.path.join(output_dir, f"%(title)s{clip_label(clip)}.%(ext)s")
         return self._run_download(url, template,
                                   {'format': AUDIO_FORMAT, 'format_sort': AUDIO_SORT,
                                    **self._clip_opts(clip)},

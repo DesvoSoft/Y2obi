@@ -110,6 +110,22 @@ class _Tee:
         return getattr(self._stream, "encoding", "utf-8")
 
 
+def write(line):
+    """Append one line to the log, if one is open.
+
+    For libraries that would otherwise print to a console nobody is reading --
+    yt-dlp's own "ERROR: ..." lines, above all. Writing them here keeps the
+    information without letting it fight a progress bar or a protocol stream.
+    """
+    if not _handle:
+        return
+    try:
+        _handle.write(scrub(str(line).rstrip()) + "\n")
+        _handle.flush()
+    except (OSError, ValueError):
+        pass
+
+
 def _rotate(path):
     """Keep the previous run's log as .1, so a crash-and-restart keeps both."""
     try:

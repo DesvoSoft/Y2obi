@@ -222,6 +222,37 @@ def playlist():
     return _playlist_response(_playlist_url(list_id))
 
 
+@app.route("/api/search", methods=["POST"])
+def search():
+    """YouTube search: ids and titles only, so a "find X and transcribe it" run
+    is one call instead of a page of scraping somewhere else."""
+    data = request.json or {}
+    query = str(data.get("query", "")).strip()
+    if not query:
+        return jsonify({"error": "Search text required"}), 400
+    try:
+        limit = int(data.get("limit") or 10)
+    except (TypeError, ValueError):
+        return jsonify({"error": "limit must be a number"}), 400
+    try:
+        try:
+            results = _make_dl().search(query, limit)
+        except BLOCKED:
+            # Same self-heal as analyze: the session the user approved has
+            # probably expired, and re-reading it costs a second.
+            if not _refresh_cookies():
+                raise
+            results = _make_dl().search(query, limit)
+    except BLOCKED as e:
+        return jsonify({"error": str(e), "needs_cookies": True,
+                        "browsers": installed_browsers()}), 400
+    except DownloadError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    return jsonify({"query": query, "results": results})
+
+
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     url = (request.json or {}).get("url", "").strip()

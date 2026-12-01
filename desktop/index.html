@@ -248,8 +248,11 @@
   /* --- url row ---------------------------------------------------------- */
   .url-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; margin-bottom: 14px; }
   .url-row.hidden { display: none; }
+  /* The link stays in the field after it is analyzed, so the row needs a way to
+     empty it without select-all-and-delete. */
+  .url-field { position: relative; min-width: 0; }
   .url-row input {
-    width: 100%; min-width: 0; height: 48px; padding: 0 16px;
+    width: 100%; min-width: 0; height: 48px; padding: 0 42px 0 16px;
     border: 1px solid var(--card-bd); border-radius: 12px;
     background: var(--field-bg); color: var(--vitra-color-text-primary);
     font-size: 15px; outline: none;
@@ -260,6 +263,17 @@
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--vitra-color-accent) 24%, transparent);
   }
   .url-row input::placeholder { color: var(--faint); }
+  .url-clear {
+    position: absolute; top: 50%; right: 8px; transform: translateY(-50%);
+    width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px;
+    background: transparent; color: var(--faint);
+    font-size: 20px; line-height: 1; cursor: pointer;
+  }
+  .url-clear:hover { background: var(--card-bg); color: var(--vitra-color-text-primary); }
+  .url-clear:focus-visible {
+    outline: 2px solid var(--vitra-color-accent); outline-offset: 1px;
+  }
+  .url-clear[hidden] { display: none; }
   .url-row .analyze-btn {
     height: 48px; min-width: 128px; border-radius: 12px; font-size: 14px; font-weight: 600;
     background: var(--card-bg); color: var(--vitra-color-text-primary);
@@ -667,7 +681,10 @@
   </div>
 
   <div class="url-row" id="urlRow">
-    <input id="urlInput" type="text" placeholder="Paste a YouTube video or playlist URL..." autofocus>
+    <div class="url-field">
+      <input id="urlInput" type="text" placeholder="Paste a link, or type what to search for..." autofocus>
+      <button class="url-clear" id="urlClear" type="button" aria-label="Clear the link" title="Clear the link" hidden>&times;</button>
+    </div>
     <button class="analyze-btn" id="analyzeBtn">Analyze</button>
   </div>
 
@@ -816,7 +833,7 @@
         <button id="detailsBtn" class="btn-details">Details</button>
       </span>
     </div>
-    <div class="kbd-hint" id="kbdHint"><kbd>Enter</kbd> analyze <span class="footer-sep">·</span> <kbd>Ctrl</kbd>+<kbd>V</kbd> paste</div>
+    <div class="kbd-hint" id="kbdHint"><kbd>Enter</kbd> <span id="kbdVerb">analyze</span> <span class="footer-sep">·</span> <kbd>Ctrl</kbd>+<kbd>V</kbd> paste</div>
   </div>
 
 </div>
@@ -859,7 +876,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const $ = id => document.getElementById(id);
   const URL_INPUT    = $('urlInput');
+  const URL_CLEAR    = $('urlClear');
   const ANALYZE_BTN  = $('analyzeBtn');
+  const KBD_VERB     = $('kbdVerb');
   const ERROR_MSG    = $('errorMsg');
   const ERROR_TEXT   = $('errorText');
   const ERROR_ACTIONS= $('errorActions');
@@ -1897,12 +1916,17 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   URL_INPUT.addEventListener('keydown', e => { if (e.key === 'Enter') onAnalyze(); });
-  // Debounced: a paste that replaces a selection fires twice, and without this
-  // both fire an /api/analyze for the same URL.
-  let pasteTimer = null;
-  URL_INPUT.addEventListener('paste', () => {
-    if (pasteTimer) clearTimeout(pasteTimer);
-    pasteTimer = setTimeout(onAnalyze, 150);
+  // A paste means "analyze this", so it replaces whatever was there and fires
+  // once. Letting the browser insert at the caret is what made a second paste
+  // arrive as "https://ahttps://b", and it is why the field used to be emptied
+  // after every analyze.
+  URL_INPUT.addEventListener('paste', e => {
+    const text = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+    if (!text.trim()) return;
+    e.preventDefault();
+    URL_INPUT.value = text.trim();
+    syncUrlClear();
+    onAnalyze();
   });
   LOAD_LIST_BTN.addEventListener('click', onLoadList);
   ANALYZE_BTN.addEventListener('click', onAnalyze);
@@ -2189,10 +2213,15 @@ document.addEventListener('DOMContentLoaded', () => {
   buildQualityChips([]);
 
   function setAnalyzing(busy) {
+    const search = urlMode() === 'search';
     ANALYZE_BTN.disabled = busy;
-    ANALYZE_BTN.textContent = busy ? 'Analyzing...' : 'Analyze';
+    ANALYZE_BTN.textContent = busy
+      ? (search ? 'Searching...' : 'Analyzing...')
+      : (search ? 'Search' : 'Analyze');
     // The status line belongs to a running job when there is one.
-    if (busy && !downloading) STATUS_TEXT.textContent = 'Fetching video info...';
+    if (busy && !downloading) {
+      STATUS_TEXT.textContent = search ? 'Searching YouTube...' : 'Fetching video info...';
+    }
   }
 
   // TXT stays locked when the build ships without the whisper engine. Local
@@ -2590,16 +2619,42 @@ document.addEventListener('DOMContentLoaded', () => {
   function fmtCount(n) { if (!n) return ''; if(n>=1000000) return (n/1000000).toFixed(1)+'M'; if(n>=1000) return Math.round(n/1000)+'K'; return String(n); }
   function fmtSize(b)  { if (!b) return ''; if(b>=1073741824) return (b/1073741824).toFixed(1)+' GB'; if(b>=1048576) return Math.round(b/1048576)+' MB'; return Math.round(b/1024)+' KB'; }
 
-  // The bar is emptied as soon as a link is taken, so it is always ready for
-  // the next paste and never shows a URL that is not the one on screen; the
-  // info card is what says which video is loaded. A link that fails comes
-  // back into the bar so it can be fixed instead of pasted again.
-  function onAnalyze() {
-    const url = URL_INPUT.value.trim();
-    if (!url) return;
-    URL_INPUT.value = '';
-    analyzeUrl(url);
+  // The bar takes either a link or a search. Which one it is decides what the
+  // button says and what Enter does, so there is no mode switch to find.
+  const looksLikeUrl = t => /^(https?:\/\/|www\.)/i.test(t) || /youtu\.?be/i.test(t);
+  const urlMode = () => (looksLikeUrl(URL_INPUT.value.trim()) ? 'analyze' : 'search');
+
+  function syncAnalyzeLabel() {
+    const search = urlMode() === 'search';
+    // While a request is in flight the button belongs to setAnalyzing().
+    if (!ANALYZE_BTN.disabled) ANALYZE_BTN.textContent = search ? 'Search' : 'Analyze';
+    KBD_VERB.textContent = search ? 'search' : 'analyze';
   }
+
+  // The link stays in the bar after it is analyzed. Emptying it the moment a
+  // paste landed made the app look like it had forgotten what it was working
+  // on, and left nothing to re-copy, edit or retry when the analyze failed.
+  // "Ready for the next paste" is handled where it belongs: the paste handler
+  // below replaces the whole value instead of inserting at the caret, so a
+  // second link never lands glued to the first.
+  function onAnalyze() {
+    const text = URL_INPUT.value.trim();
+    if (!text) return;
+    if (looksLikeUrl(text)) analyzeUrl(text);
+    else searchUrl(text);
+  }
+
+  function syncUrlClear() {
+    URL_CLEAR.hidden = !URL_INPUT.value.trim();
+    syncAnalyzeLabel();
+  }
+
+  URL_INPUT.addEventListener('input', syncUrlClear);
+  URL_CLEAR.addEventListener('click', () => {
+    URL_INPUT.value = '';
+    syncUrlClear();
+    URL_INPUT.focus();
+  });
 
   // Two links in quick succession (paste, then Enter) used to race, and the
   // slower answer won whichever it was. Only the latest request may paint.
@@ -2620,7 +2675,6 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!downloading) PROGRESS_CARD.classList.remove('visible');
     setAnalyzing(true);
     const retry = () => analyzeUrl(url);
-    const giveBack = () => { if (!URL_INPUT.value.trim()) URL_INPUT.value = url; };
 
     api('/api/analyze', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -2631,7 +2685,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (seq !== analyzeSeq) return;
       setAnalyzing(false);
       if (data.error) {
-        giveBack();
         if (data.needs_cookies) { showAuthError(data.error, data.browsers, retry); }
         else { showError(data.error); }
         return;
@@ -2669,7 +2722,64 @@ document.addEventListener('DOMContentLoaded', () => {
     })
     .catch(err => {
       if (seq !== analyzeSeq) return;
-      setAnalyzing(false); giveBack(); showError('Network error: ' + err.message);
+      setAnalyzing(false); showError('Network error: ' + err.message);
+    });
+  }
+
+  // Searching is a window affordance, not an agent tool: a human types what
+  // they want and picks from the list, while an agent is expected to find the
+  // link with its own tools and hand the URL straight to the app.
+  function searchUrl(query) {
+    const seq = ++analyzeSeq;
+    hideError();
+    videoInfo = null; currentUrl = '';
+    clearPlaylist();
+    INFO_CARD.classList.remove('visible');
+    setFmtEnabled(false); DOWNLOAD_BTN.disabled = true;
+    if (!downloading) PROGRESS_CARD.classList.remove('visible');
+    setAnalyzing(true);
+    const retry = () => searchUrl(query);
+
+    api('/api/search', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({query, limit: 20}),
+    })
+    .then(r => r.json())
+    .then(data => {
+      if (seq !== analyzeSeq) return;
+      setAnalyzing(false);
+      if (data.error) {
+        if (data.needs_cookies) { showAuthError(data.error, data.browsers, retry); }
+        else { showError(data.error); }
+        return;
+      }
+      const results = data.results || [];
+      if (!results.length) { showError(`No videos found for "${query}".`); return; }
+      showSearchResults(query, results);
+    })
+    .catch(err => {
+      if (seq !== analyzeSeq) return;
+      setAnalyzing(false); showError('Network error: ' + err.message);
+    });
+  }
+
+  // Search results are a playlist as far as the rest of the page is concerned:
+  // same rows, same checkboxes, same batch. The title doubles as the folder
+  // name the server will use, so it is kept free of characters Windows rejects.
+  function showSearchResults(query, results) {
+    const title = `Search - ${query}`;
+    const entries = results.map((r, i) => ({
+      index: i + 1, id: r.id, title: r.title, channel: r.channel || '',
+      duration: r.duration, available: true,
+    }));
+    showPlaylist({
+      kind: 'search',
+      title,
+      channel: 'YouTube search',
+      count: entries.length,
+      duration: '',
+      thumbnail: `https://i.ytimg.com/vi/${encodeURIComponent(entries[0].id)}/hqdefault.jpg`,
+      entries,
     });
   }
 
@@ -2756,13 +2866,19 @@ document.addEventListener('DOMContentLoaded', () => {
           OPEN_FILE_BTN.textContent = data.filename && data.filename.endsWith('.txt')
             ? 'Open transcript' : 'Open file';
           toast(data.filename ? 'Saved: ' + data.filename : 'Done! Check ~/Downloads/Y2obi/');
-          // A fallback client served less than the stream that was cut off.
-          // The file is named after what it really is, so Download again
-          // fetches the real one instead of finding this one "already there".
+          // Two different stories share this field. `rename` is true when a
+          // taller stream was actually in flight and got cut off -- the file is
+          // named after what it really is, so Download again fetches the real
+          // one instead of finding this one "already there". When it is false,
+          // the video simply never offered what was asked for and nothing was
+          // renamed.
           if (data.downgrade) {
-            STATUS_TEXT.textContent = `Saved at ${data.downgrade.got}p: YouTube cut the `
-              + `${data.downgrade.wanted}p stream off. Signed in it usually does not; `
-              + 'Download again to retry.';
+            STATUS_TEXT.textContent = data.downgrade.rename === false
+              ? `Saved at ${data.downgrade.got}p: this video does not offer `
+                + `${data.downgrade.wanted}p.`
+              : `Saved at ${data.downgrade.got}p: YouTube cut the `
+                + `${data.downgrade.wanted}p stream off. Signed in it usually does not; `
+                + 'Download again to retry.';
             STATUS_TEXT.classList.add('warn');
           }
         }

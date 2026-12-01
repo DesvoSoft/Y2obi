@@ -163,6 +163,98 @@ def make_sample(sandbox):
     return out if os.path.isfile(out) else None
 
 
+def check_mcp(env, sandbox, sample):
+    """Speak MCP to the real exe over real pipes.
+
+    Everything this checks is invisible to the unit tests: whether a windowed
+    build can hold a conversation on stdio at all, whether anything prints into
+    the protocol stream, and whether the tools reach the bundled ffmpeg.
+    """
+    if not sample:
+        check("MCP round trip", False, "no sample file to convert")
+        return
+    err_path = os.path.join(sandbox, "mcp-stderr.txt")
+    stray = []
+
+    with open(err_path, "w", encoding="utf-8") as err_file:
+        proc = subprocess.Popen(
+            [EXE, "mcp"], env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=err_file,
+            text=True, encoding="utf-8", errors="replace")
+
+        def send(obj):
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        def recv():
+            line = proc.stdout.readline()
+            if not line:
+                return None
+            try:
+                return json.loads(line)
+            except ValueError:
+                # Anything that is not JSON here corrupts every message after
+                # it, so it is worth failing loudly rather than skipping.
+                stray.append(line[:80])
+                return None
+
+        try:
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "qa_exe", "version": "1"}}})
+            hello = recv()
+            check("the exe answers an MCP handshake",
+                  bool(hello and hello.get("result", {}).get("protocolVersion")),
+                  str(hello)[:90])
+
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            listing = recv()
+            tools = [t["name"] for t in (listing or {}).get("result", {}).get("tools", [])]
+            check("it advertises its tools", len(tools) >= 10, ", ".join(tools))
+
+            send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "y2obi_convert",
+                             "arguments": {"path": sample, "format": "mp3"}}})
+            started = recv()
+            task = ((started or {}).get("result", {}).get("structuredContent") or {})
+            task_id = task.get("task_id")
+            check("a tool call starts a real job", bool(task_id), str(started)[:90])
+
+            done = {}
+            deadline = time.time() + 180
+            while task_id and time.time() < deadline:
+                send({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                      "params": {"name": "y2obi_wait",
+                                 "arguments": {"task_id": task_id,
+                                               "timeout_seconds": 30}}})
+                reply = recv()
+                done = ((reply or {}).get("result", {}).get("structuredContent") or {})
+                if done.get("done"):
+                    break
+            check("the job finishes through the MCP tools",
+                  bool(done.get("done")) and not done.get("error"),
+                  str(done.get("error") or done.get("status") or "no reply")[:90])
+            check("and the file it made is on disk",
+                  bool(done.get("local_path")) and os.path.isfile(done["local_path"]),
+                  done.get("local_path") or "no path")
+
+            proc.stdin.close()
+            proc.wait(timeout=60)
+            check("the MCP server exits cleanly on EOF", proc.returncode == 0,
+                  f"code {proc.returncode}")
+            check("nothing but protocol went to stdout", not stray,
+                  "; ".join(stray))
+            text = open(err_path, encoding="utf-8", errors="replace").read()
+            # The stream a client reads as diagnostics has to stay quiet, or a
+            # real failure is buried in boot noise nobody will read.
+            check("stderr stayed quiet", not text.strip(), text.strip()[:90])
+        finally:
+            if proc.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True)
+
+
 def main():
     if not os.path.isfile(EXE):
         raise SystemExit(f"no exe at {EXE} — run: pyinstaller build.spec")
@@ -262,6 +354,31 @@ def main():
         print("\n-- shutdown --")
         app.stop()
         check("the exe exits when asked", app.proc.poll() is not None)
+
+        # The window is gone; what follows are the two faces a terminal and an
+        # agent see, and both are separate processes with their own engine.
+        env = dict(os.environ)
+        env["Y2OBI_HOME"] = os.path.join(sandbox, "home")
+        env["Y2OBI_OUTPUT"] = os.path.join(sandbox, "downloads")
+        env["Y2OBI_LOG_DIR"] = app.log_dir
+
+        print("\n-- the exe from a terminal --")
+        try:
+            r = subprocess.run([EXE, "doctor"], env=env, capture_output=True,
+                               text=True, encoding="utf-8", errors="replace",
+                               timeout=180)
+            # A windowed build starts with sys.stdout = None. This passing means
+            # the pipe was recovered, which is the only reason any CLI verb can
+            # report anything from the exe users actually download.
+            said = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            check("`Y2obi doctor` answers on a pipe",
+                  r.returncode == 0 and "ffmpeg" in (r.stdout or ""),
+                  said[0] if said else "no output")
+        except subprocess.TimeoutExpired:
+            check("`Y2obi doctor` answers on a pipe", False, "timed out")
+
+        print("\n-- the exe as an MCP server --")
+        check_mcp(env, sandbox, sample)
 
     finally:
         app.stop()
