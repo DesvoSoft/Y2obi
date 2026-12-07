@@ -37,24 +37,39 @@ WAIT_DEFAULT = 55
 WAIT_MAX = 600
 
 INSTRUCTIONS = """\
-Y2obi downloads from YouTube and transcribes audio offline, on this machine.
+Y2obi is a Windows app that downloads YouTube video/audio and transcribes speech
+offline, on the user's machine. You are talking to its headless MCP server; the
+window is optional, so do not ask the user to open the app.
 
-Workflow: y2obi_analyze (metadata, whether there is audio) -> y2obi_download or
-y2obi_transcribe -> y2obi_wait.
+The user will speak naturally: "download this video", "just the audio",
+"transcribe this", "what is in this video", "convert this file". You already have
+the tools; never ask the user to name one. Map the request:
+- metadata / is there audio: y2obi_analyze (use it first when given a link)
+- video or audio: y2obi_download (mp4 for video, mp3 for audio/music)
+- text only: y2obi_transcribe, or y2obi_download with format=txt
+- both media and a transcript: y2obi_download, then y2obi_transcribe (two jobs)
+- local file conversion: y2obi_convert
+- model catalogue / download: y2obi_models
+- settings: y2obi_config
+- a failure you cannot explain: y2obi_diagnostics
 
-Y2obi has no search tool on purpose: find the video with your own tools and
-bring the URL here. The app searches only in its window, for the human.
+Every job returns a task_id immediately and the work continues in the
+background; call y2obi_wait with that id (default 55s, max 600). If it answers
+done=false, call it again. Only one media job runs at a time: a second one is
+rejected with busy_task_id, so wait or cancel first.
 
-Every job tool returns a task_id immediately and the work continues in the
-background; call y2obi_wait with that id to follow it. Only one media job runs
-at a time: a second one is rejected with busy_task_id, so wait or cancel first.
-
-Transcripts are plain .txt next to the media in Downloads\\Y2obi. Read the file
-to answer questions about its content, then summarise -- do not paste a whole
+Paths are absolute Windows paths, in Downloads\\Y2obi unless the user configured
+another folder. Return the path(s) to the user. For a transcript, read the .txt
+to answer questions about its content, then summarise; do not paste a whole
 hour-long transcript into the conversation.
 
-Paths are absolute Windows paths. Files land in Downloads\\Y2obi unless the user
-changed the output folder.
+The first transcription with a model downloads it once: small ~488 MB,
+large-v3-turbo ~1.6 GB (the default). Say so when the wait will be long. If a
+tool returns needs_cookies, ask the user to run `Y2obi.exe --signin` once and retry;
+do not bring up signing in before a tool asks for it.
+
+Y2obi has no search tool on purpose: find the video with your own tools and
+bring the URL here.
 """
 
 
@@ -82,10 +97,12 @@ TOOLS = [
     {
         "name": "y2obi_download",
         "description": (
-            "Start downloading a YouTube video. Returns a task_id at once; the "
-            "download runs in the background. format=mp4 (video+audio), mp3 "
-            "(audio only), webm (VP9), or txt (transcribe instead of "
-            "downloading). Optionally trim with clip_start/clip_end."),
+            "Start downloading a YouTube video. Use this for \"download this "
+            "video\" or \"get the audio\". Returns a task_id at once; the download "
+            "runs in the background. format=mp4 (video+audio), mp3 (audio only), "
+            "webm (VP9), or txt (transcribe instead of downloading). For both a "
+            "media file and a transcript, call this and then y2obi_transcribe. "
+            "Optionally trim with clip_start/clip_end."),
         "inputSchema": _schema(
             url={"type": "string"},
             format={"type": "string", "enum": ["mp4", "mp3", "webm", "txt"],
@@ -105,10 +122,11 @@ TOOLS = [
     {
         "name": "y2obi_transcribe",
         "description": (
-            "Transcribe speech to text, from a YouTube URL or a local audio/video "
-            "file already on disk. Writes .txt and .srt next to the output "
-            "folder and returns a task_id. Runs offline with whisper; the first "
-            "use of a model downloads it once."),
+            "Transcribe speech to text. Use this for \"transcribe this\" or "
+            "\"give me the text\", from a YouTube URL or a local audio/video file "
+            "already on disk. Writes .txt and .srt next to the output folder and "
+            "returns a task_id. Runs offline with whisper; the first use of a "
+            "model downloads it once."),
         "inputSchema": _schema(
             target={"type": "string",
                     "description": "A YouTube URL or an absolute path to a local file."},
@@ -177,10 +195,13 @@ TOOLS = [
         "description": (
             "Read the saved preferences (default model, language, processing "
             "device, timestamp interval, where files go). Pass `set` to change "
-            "them, e.g. {\"model\": \"small\", \"lang\": \"es\"}."),
+            "them, e.g. {\"model\": \"small\", \"lang\": \"es\"}. Supported keys: "
+            "model, lang, device, ts_interval, srt, ts_ranges, connections, "
+            "mp3_tags, also_transcribe."),
         "inputSchema": _schema(
             set={"type": "object",
-                 "description": "Keys to change: model, lang, device, ts_interval, srt."},
+                 "description": "Keys to change: model, lang, device, ts_interval, "
+                                "srt, ts_ranges, connections, mp3_tags, also_transcribe."},
         ),
     },
     {
@@ -244,7 +265,7 @@ def _describe_finish(snapshot):
         body = f"Failed: {snapshot['error']}"
         if snapshot.get("needs_cookies"):
             body += ("\n\nYouTube wants a signed-in session. Ask the user to "
-                     "run `Y2obi --signin` (or Settings -> YouTube sign-in in "
+                     "run `Y2obi.exe --signin` (or Settings -> YouTube sign-in in "
                      "the app window), then retry.")
         return _text(body, is_error=True, structured=snapshot)
     lines = []
@@ -471,7 +492,7 @@ def _dispatch(handler, engine, arguments):
         body = f"YouTube wants a signed-in session: {e}"
         for b in e.browsers:
             body += f"\n- {b.get('name')}: {b.get('note')}"
-        body += "\nAsk the user to run `Y2obi --signin`, then retry."
+        body += "\nAsk the user to run `Y2obi.exe --signin`, then retry."
         return _text(body, is_error=True)
     except EngineError as e:
         return _text(f"Error: {e}", is_error=True)

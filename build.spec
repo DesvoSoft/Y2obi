@@ -138,6 +138,12 @@ a = Analysis(
         'werkzeug.exceptions',
         'werkzeug.middleware',
         'werkzeug.middleware.shared_data',
+        # Imported inside main() only in the --finish-update branch. PyInstaller
+        # usually follows function-local imports, but this module is the one the
+        # downloaded exe needs to run at all; name it so a future refactor that
+        # hides the import cannot ship an exe that cannot install itself.
+        'app.updates',
+        'app.diagnostics',
         # yt-dlp
         'yt_dlp',
         'yt_dlp.extractor',

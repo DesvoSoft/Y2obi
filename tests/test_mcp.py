@@ -109,6 +109,17 @@ class Handshake(unittest.TestCase):
             "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn("y2obi_wait", r["result"]["instructions"])
 
+    def test_instructions_map_natural_language_and_forbid_tool_name_questions(self):
+        # The user says "download this video", not "call y2obi_download". The
+        # handshake is the skill the agent sees before any prompt.
+        r = mcp.handle(FakeEngine(), {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        text = r["result"]["instructions"].lower()
+        self.assertIn("never ask the user to name", text)
+        self.assertIn("download", text)
+        self.assertIn("transcribe", text)
+        self.assertIn("needs_cookies", text)
+
 
 class Protocol(unittest.TestCase):
     def test_notification_gets_no_reply(self):

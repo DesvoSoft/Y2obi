@@ -121,6 +121,7 @@ def _parse_args(argv=None):
                     help="force CPU transcription for this run, ignoring the saved setting")
     ap.add_argument("--signin", action="store_true",
                     help="open a YouTube sign-in window (used internally by the app)")
+    ap.add_argument("--finish-update", metavar="STATE", help=argparse.SUPPRESS)
     ap.add_argument("--version", action="version", version=f"Y2obi {VERSION}")
     return ap.parse_args(argv)
 
@@ -163,11 +164,11 @@ def _claim_single_instance():
 class Api:
     """Exposed to the page as `window.pywebview.api`.
 
-    Only one thing genuinely needs the native layer: a real filesystem path.
-    WebView2, like any browser, refuses to give one out from `<input type=file>`,
-    and pushing a 2 GB video through the HTTP layer just to learn its name would
-    be absurd. So the picker lives here and hands the path back; the server then
-    reads the file straight off disk.
+    Two things genuinely need the native layer: a real filesystem path, and a
+    clean shutdown for the updater. WebView2, like any browser, refuses to give
+    a path out from `<input type=file>`, and pushing a 2 GB video through the
+    HTTP layer just to learn its name would be absurd. So the picker lives here
+    and hands the path back; the server then reads the file straight off disk.
     """
 
     def __init__(self):
@@ -199,6 +200,17 @@ class Api:
             file_types=(f"Audio and video ({patterns})", "All files (*.*)"),
         )
         return result[0] if result else None
+
+    def quit(self):
+        """Close the window for a clean update restart.
+
+        `os._exit` would leave the onefile payload behind; letting the window
+        close normally returns from webview.start() and lets the bootloader
+        clean %TEMP%. The server keeps a slow fallback in case this never runs.
+        """
+        if self._window:
+            self._window.destroy()
+        return True
 
 
 class FFmpegSplash:
@@ -373,6 +385,19 @@ def main(argv=None):
         return cli_main(argv)
 
     args = _parse_args(argv)
+    # The downloaded exe installs itself. This branch has to run before the
+    # stall watchdog, diagnostics, single-instance mutex and splash: it is a
+    # short-lived process with no window, and it must not claim the lock the
+    # old instance still holds.
+    if args.finish_update:
+        from app.updates import finish_update
+        return finish_update(args.finish_update)
+    if getattr(sys, "frozen", False):
+        try:
+            from app.updates import cleanup_old_exe
+            cleanup_old_exe()
+        except Exception:
+            pass
     _arm_stall_watchdog()
     if args.signin:
         # No splash, no server, no single-instance lock: this is a short-lived

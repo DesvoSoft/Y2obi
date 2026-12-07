@@ -345,7 +345,7 @@ class FailedRungCleanup(unittest.TestCase):
 
 
 class QualityFallback(unittest.TestCase):
-    """android_vr 403s halfway through a 4K stream, android then serves 360p.
+    """The first client 403s halfway through a 4K stream, the next serves 360p.
     That is a download, but not the one asked for, and it must say so."""
 
     def _download(self, quality, first_height=2160, got=360):
@@ -495,7 +495,7 @@ class BatchRun(_Base):
     def test_a_download_batch_saves_numbered_files_in_the_folder(self):
         seen = []
 
-        def download(task_id, url, out_dir, name, fmt, quality, *a):
+        def download(task_id, url, out_dir, name, fmt, quality, *a, **kw):
             seen.append((name, fmt, quality))
             open(os.path.join(out_dir, f"{name} [{quality}].mp4"), "w").close()
         items = self._items("aaaaaaaaaaa", "bbbbbbbbbbb")
@@ -521,7 +521,7 @@ class BatchRun(_Base):
         self.assertEqual(seen, [])
 
     def test_a_lower_quality_fallback_is_flagged_and_retried_next_run(self):
-        def download(task_id, url, out_dir, name, fmt, quality, *a):
+        def download(task_id, url, out_dir, name, fmt, quality, *a, **kw):
             if "bbbbbbbbbbb" in url:
                 # What Downloader._label_downgrade leaves behind.
                 open(os.path.join(out_dir, f"{name} [360p].mp4"), "w").close()

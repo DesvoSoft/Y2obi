@@ -10,7 +10,7 @@ asserts the two agree, because a mismatch there is invisible until someone reads
 the properties of a shipped exe.
 """
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 
 def as_tuple(text=None):

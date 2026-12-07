@@ -25,6 +25,13 @@
        - --vitra-color-text-tertiary is never used for text that carries
          meaning (it is 60% alpha in pastel, ~2.4:1) — use --faint instead.
      --------------------------------------------------------------------- */
+  /* State colours drive the ambient layer, the thin top line, the progress
+     bar and the logo ring. Registered properties are what let the hue slide
+     from downloading to transcribing instead of snapping between two paints. */
+  @property --state-h { syntax: '<number>'; inherits: true; initial-value: 158; }
+  @property --state-s { syntax: '<percentage>'; inherits: true; initial-value: 72%; }
+  @property --state-l { syntax: '<percentage>'; inherits: true; initial-value: 58%; }
+
   :root {
     --panel-bg:  color-mix(in srgb, var(--vitra-color-bg) 62%, transparent);
     --panel-bd:  color-mix(in srgb, var(--vitra-color-text-primary) 14%, transparent);
@@ -34,10 +41,34 @@
     --field-bg:  color-mix(in srgb, var(--vitra-color-bg) 55%, transparent);
     --faint:     color-mix(in srgb, var(--vitra-color-text-primary) 62%, transparent);
     --on-accent: var(--vitra-color-text-inverse);
+    /* Accent used as *ink* (text, icons, focus rings) rather than as a fill.
+       On a dark sheet the accent itself has enough contrast; on a light one it
+       is a pastel and drops below 2:1, so light themes mix it toward the text
+       colour. Fills keep using --vitra-color-accent and --on-accent. */
+    --accent-ink: var(--vitra-color-accent);
     --ok-fg:  #2ced8c; --ok-bg:  rgba(16,183,99,.16);  --ok-bd:  rgba(16,183,99,.35);
     --bad-fg: #f37272; --bad-bg: rgba(239,67,67,.14);  --bad-bd: rgba(239,67,67,.32);
     --warn-fg: #f2b84b;
     --fx-op: .55;
+    /* Reactive scene palette strengths. These are numbers, not colours, so
+       they can be used inside hsl(... / calc(...)) and stay themeable. The
+       per-state opacities below decide how loud each layer gets. */
+    --scene-wash-a: .62;
+    --scene-aurora-a: .34;
+    --scene-band-a: .14;
+    --scene-voice-a: .85;
+    --scene-tide-a: .22;
+    --scene-ink-l: 62%;
+    --scene-wash-op: .55;
+    --scene-aurora-op: .35;
+    --scene-band-op: .35;
+    /* Motion tokens. Vitra already ships the strong ease-out this app wants;
+       using it here keeps every hand-written transition on the same curve. */
+    --ease-out: var(--vitra-ease-luxury, cubic-bezier(.23, 1, .32, 1));
+    --ease-in-out: cubic-bezier(.77, 0, .175, 1);
+    --dur-press: 120ms;
+    --dur-card: 180ms;
+    --dur-modal: 200ms;
     /* Two companions for the accent in the particle field, a step around the
        wheel each way, so the drift stays part of the same palette. */
     --fx-2: hsl(calc(var(--vitra-color-accent-h) + 40) var(--vitra-color-accent-s) var(--vitra-color-accent-l));
@@ -64,10 +95,20 @@
     /* The saturation comes from the accent rather than a fixed 85% so the
        neutral family stays neutral instead of tinting its own ink. */
     --on-accent: hsl(var(--vitra-color-accent-h) var(--vitra-color-accent-s) 10%);
+    --accent-ink: hsl(var(--vitra-color-accent-h) var(--vitra-color-accent-s) 22%);
+    /* 62% of the dark ink on white lands at 4.7:1; 70% still reads as secondary
+       but clears 6:1, which matters for the 11-12px footers and hints. */
+    --faint: color-mix(in srgb, var(--vitra-color-text-primary) 70%, transparent);
     --ok-fg:  #0a7040; --ok-bg:  rgba(16,183,99,.14); --ok-bd:  rgba(16,183,99,.4);
     --bad-fg: #b02020; --bad-bg: rgba(239,67,67,.1);  --bad-bd: rgba(239,67,67,.3);
     --warn-fg: #855400;
     --fx-op: .3;
+    --scene-wash-a: .34;
+    --scene-aurora-a: .16;
+    --scene-band-a: .08;
+    --scene-voice-a: .55;
+    --scene-tide-a: .12;
+    --scene-ink-l: 42%;
   }
 
   /* Neutral + light is the black-on-white end of the picker: a pale grey fill
@@ -76,6 +117,7 @@
   [data-theme="light"][data-accent="neutral"] {
     --vitra-color-accent-l: 24%;
     --on-accent: #fff;
+    --accent-ink: hsl(220 8% 22%);
   }
 
   *, *::before, *::after { box-sizing: border-box; }
@@ -92,8 +134,8 @@
   .analyze-btn:focus-visible, .btn-cancel:focus-visible,
   .cookie-badge:focus-visible, .footer-link:focus-visible {
     outline: none;
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--vitra-color-accent) 45%, transparent);
-    border-color: var(--vitra-color-accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-ink) 60%, transparent);
+    border-color: var(--accent-ink);
   }
   /* The theme dots are solid colour swatches, so an accent ring can vanish
      against the swatch itself — use the text colour, which always contrasts. */
@@ -105,7 +147,449 @@
     padding: 22px; overflow: auto;
     background: var(--vitra-color-bg);
     color: var(--vitra-color-text-primary);
+    --state-h: var(--vitra-color-accent-h);
+    --state-s: var(--vitra-color-accent-s);
+    --state-l: 58%;
+    /* The palette leads a state change; 900ms is slow enough to read as one
+       movement and fast enough that a short analyze does not finish mid-fade. */
+    transition: --state-h 900ms var(--ease-in-out),
+                --state-s 900ms var(--ease-in-out),
+                --state-l 900ms var(--ease-in-out);
   }
+
+  /* Activity colours. The hue is derived from the chosen accent so purple,
+     green and neutral all stay in the same family; transcribing is a clear
+     step around the wheel so the change is felt, not just measured. */
+  body[data-state="analyzing"] {
+    --state-h: calc(var(--vitra-color-accent-h) + 24);
+    --state-s: max(var(--vitra-color-accent-s), 42%);
+    --state-l: 62%;
+  }
+  body[data-state="downloading"] {
+    --state-h: var(--vitra-color-accent-h);
+    --state-s: max(var(--vitra-color-accent-s), 42%);
+    --state-l: 58%;
+  }
+  body[data-state="converting"] {
+    --state-h: calc(var(--vitra-color-accent-h) - 22);
+    --state-s: max(var(--vitra-color-accent-s), 42%);
+    --state-l: 60%;
+  }
+  body[data-state="transcribing"] {
+    --state-h: calc(var(--vitra-color-accent-h) + 48);
+    --state-s: max(var(--vitra-color-accent-s), 48%);
+    --state-l: 62%;
+  }
+  body[data-state="success"] {
+    --state-h: 152; --state-s: 68%; --state-l: 52%;
+  }
+  body[data-state="error"] {
+    --state-h: 2; --state-s: 72%; --state-l: 58%;
+  }
+  body[data-state="cancelled"] {
+    --state-h: var(--vitra-color-accent-h);
+    --state-s: 10%; --state-l: 58%;
+  }
+  /* Purple +48 lands on magenta, which is a different brand colour. Voice is
+     blue instead, so transcribing still reads as its own mode without turning
+     the violet family pink. */
+  [data-accent="purple"] body[data-state="transcribing"] {
+    --state-h: 214; --state-s: 72%; --state-l: 62%;
+  }
+  /* Neutral is a deliberate black-and-white choice. Keep the activity colour
+     close to that palette; the motion and the line still show the job. */
+  html[data-accent="neutral"] body[data-state="analyzing"],
+  html[data-accent="neutral"] body[data-state="downloading"],
+  html[data-accent="neutral"] body[data-state="converting"],
+  html[data-accent="neutral"] body[data-state="transcribing"] {
+    --state-h: 220; --state-s: 16%; --state-l: 60%;
+  }
+
+  /* ---------------------------------------------------------------------
+     Reactive scene.
+
+     The old layer was two drifting radial gradients: it changed colour with
+     the state but never looked like anything was happening. This scene is
+     built from a few cheap, compositor-only signatures:
+       - wash: three large soft colour fields that drift and shift hue;
+       - aurora: a slow conic colour sweep, masked to a ring;
+       - bands: diagonal light currents that flow across the page;
+       - sweep: radar for "analyzing";
+       - encoder: a ticking ring for "converting";
+       - voice: vertical bars for "transcribing";
+       - tide: a bottom wash scaled by --p, the real job progress;
+       - seal/crack: one-shot success/error punctuation.
+     Only transform and opacity animate on the loops; the gradients are
+     painted once and no blur filter is animated. Every layer stays behind the
+     panel and the alpha is capped, so the text remains the loudest thing.
+     --------------------------------------------------------------------- */
+  .state-layer {
+    position: fixed; inset: 0; z-index: 0; overflow: hidden;
+    pointer-events: none; contain: layout paint;
+  }
+  .state-layer.paused * { animation-play-state: paused !important; }
+
+  /* The wash and aurora sit in a wrapper so the pointer can nudge the whole
+     colour field without touching the flow bands. */
+  .scene-depth {
+    position: absolute; inset: -5%;
+    transform: translate3d(calc(var(--mx, 0) * 14px),
+                          calc(var(--my, 0) * 10px), 0);
+    transition: transform 500ms var(--ease-out);
+    will-change: transform;
+  }
+  .scene-wash {
+    position: absolute; inset: 0;
+    opacity: var(--scene-wash-op); transition: opacity 900ms var(--ease-in-out);
+  }
+  .scene-wash i {
+    position: absolute; border-radius: 50%;
+    width: 88vmax; height: 88vmax;
+    animation: wash-drift 28s var(--ease-in-out) infinite alternate;
+    will-change: transform;
+  }
+  .scene-wash i:nth-child(1) {
+    top: -34%; left: -26%;
+    background: radial-gradient(circle,
+      hsl(var(--state-h) var(--state-s) var(--state-l) / calc(var(--scene-wash-a) * .95)) 0%,
+      transparent 66%);
+  }
+  .scene-wash i:nth-child(2) {
+    right: -28%; bottom: -36%; width: 74vmax; height: 74vmax;
+    background: radial-gradient(circle,
+      hsl(calc(var(--state-h) + 26) var(--state-s) var(--state-l) / calc(var(--scene-wash-a) * .62)) 0%,
+      transparent 66%);
+    animation-duration: 38s; animation-delay: -12s;
+  }
+  .scene-wash i:nth-child(3) {
+    top: 22%; left: 48%; width: 58vmax; height: 58vmax;
+    background: radial-gradient(circle,
+      hsl(calc(var(--state-h) - 24) var(--state-s) var(--state-l) / calc(var(--scene-wash-a) * .46)) 0%,
+      transparent 66%);
+    animation-duration: 33s; animation-delay: -19s;
+  }
+  @keyframes wash-drift {
+    from { transform: translate3d(-4%, -3%, 0) scale(1); }
+    to   { transform: translate3d(6%, 5%, 0) scale(1.16); }
+  }
+
+  .scene-aurora {
+    position: absolute; inset: -28%;
+    opacity: var(--scene-aurora-op); transition: opacity 900ms var(--ease-in-out);
+    background: conic-gradient(from 0deg,
+      transparent 0deg,
+      hsl(var(--state-h) var(--state-s) var(--state-l) / calc(var(--scene-aurora-a) * .85)) 54deg,
+      transparent 128deg,
+      hsl(calc(var(--state-h) + 26) var(--state-s) var(--state-l) / calc(var(--scene-aurora-a) * .55)) 214deg,
+      transparent 304deg);
+    -webkit-mask-image: radial-gradient(circle at 50% 50%,
+      transparent 10%, #000 38%, transparent 76%);
+    mask-image: radial-gradient(circle at 50% 50%,
+      transparent 10%, #000 38%, transparent 76%);
+    animation: aurora-spin 56s linear infinite;
+    will-change: transform;
+  }
+  @keyframes aurora-spin { to { transform: rotate(360deg); } }
+
+  .scene-bands {
+    position: absolute; inset: -32%;
+    opacity: var(--scene-band-op); transition: opacity 900ms var(--ease-in-out);
+    transform: rotate(-11deg);
+  }
+  .scene-bands i {
+    position: absolute; inset: 0;
+    width: 200%; height: 100%;
+    animation: band-flow 30s linear infinite;
+    will-change: transform;
+  }
+  .scene-bands i:nth-child(1) {
+    background: repeating-linear-gradient(90deg,
+      transparent 0 5.4%,
+      hsl(var(--state-h) var(--state-s) var(--scene-ink-l) / var(--scene-band-a)) 5.4% 6.2%,
+      transparent 6.2% 13%);
+  }
+  .scene-bands i:nth-child(2) {
+    background: repeating-linear-gradient(90deg,
+      transparent 0 9%,
+      hsl(calc(var(--state-h) + 26) var(--state-s) var(--scene-ink-l) / calc(var(--scene-band-a) * .7)) 9% 11.8%,
+      transparent 11.8% 23%);
+    animation-duration: 44s; animation-direction: reverse;
+  }
+  .scene-bands i:nth-child(3) {
+    background: repeating-linear-gradient(90deg,
+      transparent 0 3.2%,
+      hsl(calc(var(--state-h) - 22) var(--state-s) var(--scene-ink-l) / calc(var(--scene-band-a) * .55)) 3.2% 3.9%,
+      transparent 3.9% 7.4%);
+    animation-duration: 22s;
+  }
+  @keyframes band-flow {
+    from { transform: translate3d(0, 0, 0); }
+    to   { transform: translate3d(-50%, 0, 0); }
+  }
+  /* Converting reads as an encoder: the current ticks instead of gliding. */
+  body[data-state="converting"] .scene-bands i {
+    animation-timing-function: steps(12, end);
+  }
+
+  /* Download gets one deliberately fast current on top of the slow bands.
+     Without it the scene reads as "drifting" rather than "moving data"; the
+     thin lines are the only thing that runs at less than 20 seconds. */
+  .scene-flow {
+    position: absolute; inset: -40%;
+    opacity: 0; transform: rotate(-11deg);
+    transition: opacity 700ms var(--ease-in-out);
+    pointer-events: none;
+  }
+  .scene-flow::before {
+    content: ''; position: absolute; inset: 0;
+    width: 200%; height: 100%;
+    background: repeating-linear-gradient(90deg,
+      transparent 0 2.6%,
+      hsl(var(--state-h) var(--state-s) 78% / .12) 2.6% 3.0%,
+      transparent 3.0% 4.8%);
+    animation: band-flow 7s linear infinite;
+    will-change: transform;
+  }
+  body[data-state="downloading"] .scene-flow { opacity: .85; }
+
+  .scene-rings {
+    position: absolute; top: 50%; left: 50%;
+    width: 100vmin; height: 100vmin;
+    margin: -50vmin 0 0 -50vmin;
+    border-radius: 50%; opacity: 0;
+    background: repeating-radial-gradient(circle,
+      transparent 0 17%,
+      hsl(var(--state-h) var(--state-s) var(--state-l) / .16) 17.3% 18%,
+      transparent 18.3% 34%);
+    transform: scale(.86);
+  }
+  body[data-state="analyzing"] .scene-rings {
+    opacity: 1;
+    animation: radar-pulse 3.6s var(--ease-out) infinite;
+  }
+  @keyframes radar-pulse {
+    0%   { transform: scale(.82); opacity: .55; }
+    70%  { transform: scale(1.12); opacity: .15; }
+    100% { transform: scale(1.18); opacity: 0; }
+  }
+
+  /* A single ring fired when a job changes mode. It makes the palette slide
+     read as a deliberate transition instead of a hue that quietly drifts. */
+  .scene-pulse {
+    position: absolute; top: 50%; left: 50%;
+    width: 44vmin; height: 44vmin;
+    margin: -22vmin 0 0 -22vmin;
+    border-radius: 50%;
+    border: 2px solid hsl(var(--state-h) var(--state-s) var(--state-l) / .5);
+    box-shadow: 0 0 36px hsl(var(--state-h) var(--state-s) var(--state-l) / .16),
+                inset 0 0 26px hsl(var(--state-h) var(--state-s) var(--state-l) / .10);
+    opacity: 0; transform: scale(.82); pointer-events: none;
+  }
+  .scene-pulse.fire { animation: state-pulse 900ms var(--ease-out) both; }
+  @keyframes state-pulse {
+    0%   { opacity: .6; transform: scale(.82); }
+    100% { opacity: 0; transform: scale(1.55); }
+  }
+
+  .scene-sweep {
+    position: absolute; inset: -38%;
+    opacity: 0; transition: opacity 700ms var(--ease-in-out);
+    background: conic-gradient(from 0deg,
+      transparent 0deg 187deg,
+      hsl(var(--state-h) var(--state-s) var(--state-l) / calc(var(--scene-aurora-a) * .95)) 230deg,
+      transparent 281deg);
+    -webkit-mask-image: radial-gradient(circle at 50% 50%,
+      transparent 16%, #000 42%, transparent 74%);
+    mask-image: radial-gradient(circle at 50% 50%,
+      transparent 16%, #000 42%, transparent 74%);
+    animation: sweep-spin 7s linear infinite;
+    animation-play-state: paused;
+    will-change: transform;
+  }
+  body[data-state="analyzing"] .scene-sweep {
+    opacity: 1; animation-play-state: running;
+  }
+  @keyframes sweep-spin { to { transform: rotate(360deg); } }
+
+  .scene-encoder {
+    position: absolute; top: 50%; left: 50%;
+    width: 78vmin; height: 78vmin;
+    margin: -39vmin 0 0 -39vmin;
+    border-radius: 50%; opacity: 0;
+    /* A dashed border instead of a masked conic gradient: the mask's 50% sits
+       near the centre of a square, so the ring was hidden behind the panel.
+       This ring is 22px thick and large enough to read through the glass. */
+    border: 22px dashed hsl(var(--state-h) var(--state-s) var(--state-l) / .40);
+    box-shadow: 0 0 44px hsl(var(--state-h) var(--state-s) var(--state-l) / .10);
+    animation: encoder-spin 8s steps(24, end) infinite;
+    animation-play-state: paused;
+    transition: opacity 700ms var(--ease-in-out);
+    will-change: transform;
+  }
+  body[data-state="converting"] .scene-encoder {
+    opacity: .95; animation-play-state: running;
+  }
+  @keyframes encoder-spin { to { transform: rotate(360deg); } }
+
+  .scene-voice {
+    position: absolute; left: 0; right: 0; bottom: -5%;
+    height: 68vh; display: flex; align-items: flex-end;
+    justify-content: center; gap: clamp(12px, 2.2vw, 28px);
+    padding: 0 4%; opacity: 0;
+    transition: opacity 800ms var(--ease-in-out);
+    -webkit-mask-image: linear-gradient(to top, #000 0 72%, transparent 100%);
+    mask-image: linear-gradient(to top, #000 0 72%, transparent 100%);
+  }
+  .scene-voice i {
+    flex: 0 0 clamp(16px, 2.4vw, 30px);
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(to top,
+      hsl(var(--state-h) var(--state-s) var(--scene-ink-l) / var(--scene-voice-a)),
+      transparent 86%);
+    transform: scaleY(.08); transform-origin: bottom center;
+    animation: voice-breathe 1s var(--ease-in-out) infinite alternate;
+    animation-play-state: paused;
+    will-change: transform;
+  }
+  body[data-state="transcribing"] .scene-voice { opacity: 1; }
+  body[data-state="transcribing"] .scene-voice i { animation-play-state: running; }
+  /* Voice needs a little more of the scene to come through the glass than the
+     other states; six points of panel opacity is enough and leaves the text
+     untouched. */
+  body[data-state="transcribing"] .app-wrap {
+    background: color-mix(in srgb, var(--vitra-color-bg) 56%, transparent);
+  }
+  @keyframes voice-breathe {
+    from { transform: scaleY(.1); opacity: .5; }
+    to   { transform: scaleY(1); opacity: 1; }
+  }
+
+  .scene-tide {
+    position: absolute; inset: 0;
+    transform: scaleY(var(--p, 0)); transform-origin: bottom center;
+    opacity: 0;
+    background: linear-gradient(to top,
+      hsl(var(--state-h) var(--state-s) var(--state-l) / var(--scene-tide-a)) 0%,
+      transparent 64%);
+    transition: transform 650ms var(--ease-out), opacity 650ms var(--ease-out);
+    will-change: transform;
+  }
+  body[data-running="1"] .scene-tide,
+  body[data-state="success"] .scene-tide { opacity: 1; }
+
+  .scene-bloom {
+    position: absolute; inset: 0; opacity: 0;
+    background: radial-gradient(circle at 50% 50%,
+      hsl(var(--state-h) var(--state-s) var(--state-l) / .30) 0%,
+      transparent 58%);
+  }
+  body[data-state="success"] .scene-bloom {
+    animation: scene-bloom 1100ms var(--ease-out) both;
+  }
+  body[data-state="error"] .scene-bloom {
+    animation: scene-bloom 900ms var(--ease-out) both;
+  }
+  @keyframes scene-bloom {
+    0%   { opacity: 0; transform: scale(.92); }
+    22%  { opacity: 1; }
+    100% { opacity: 0; transform: scale(1.12); }
+  }
+
+  .scene-seal {
+    position: absolute; top: 50%; left: 50%;
+    width: 96vmin; height: 96vmin;
+    margin: -48vmin 0 0 -48vmin;
+    border-radius: 50%; border: 4px solid
+      hsl(var(--state-h) var(--state-s) var(--state-l) / .65);
+    box-shadow: 0 0 44px hsl(var(--state-h) var(--state-s) var(--state-l) / .22),
+                inset 0 0 34px hsl(var(--state-h) var(--state-s) var(--state-l) / .12);
+    opacity: 0; transform: scale(.65);
+  }
+  body[data-state="success"] .scene-seal,
+  body[data-state="error"] .scene-seal {
+    animation: seal-out 900ms var(--ease-out) both;
+  }
+  @keyframes seal-out {
+    0%   { opacity: .72; transform: scale(.65); }
+    65%  { opacity: .28; }
+    100% { opacity: 0; transform: scale(1.38); }
+  }
+
+  .scene-crack {
+    position: absolute; left: 0; right: 0; top: 5%; height: 54px;
+    opacity: 0; transform: scaleX(0); transform-origin: center;
+    background: linear-gradient(90deg, transparent,
+      hsl(2 72% 58% / .7) 25%, hsl(2 72% 58% / .9) 50%,
+      hsl(2 72% 58% / .7) 75%, transparent);
+    clip-path: polygon(0 48%, 9% 44%, 19% 54%, 29% 46%, 39% 56%, 49% 45%,
+      59% 55%, 69% 44%, 79% 54%, 89% 46%, 100% 50%, 100% 54%,
+      89% 50%, 79% 58%, 69% 48%, 59% 59%, 49% 49%, 39% 60%, 29% 50%,
+      19% 58%, 9% 48%, 0 52%);
+  }
+  body[data-state="error"] .scene-crack {
+    animation: crack-draw 1600ms var(--ease-out) both;
+  }
+  @keyframes crack-draw {
+    0%   { opacity: 0; transform: scaleX(0); }
+    12%  { opacity: .95; transform: scaleX(1); }
+    74%  { opacity: .8; transform: scaleX(1); }
+    100% { opacity: 0; transform: scaleX(1); }
+  }
+
+  /* Activity intensity. The palette hue changes above; this table decides how
+     much of the scene each state is allowed to show. */
+  body[data-state="idle"]        { --scene-wash-op: .50; --scene-aurora-op: .32; --scene-band-op: .30; }
+  body[data-state="analyzing"]   { --scene-wash-op: .82; --scene-aurora-op: .58; --scene-band-op: .50; }
+  body[data-state="downloading"] { --scene-wash-op: 1;   --scene-aurora-op: .82; --scene-band-op: 1; }
+  body[data-state="converting"]  { --scene-wash-op: .92; --scene-aurora-op: .72; --scene-band-op: .78; }
+  body[data-state="transcribing"]{ --scene-wash-op: .88; --scene-aurora-op: .66; --scene-band-op: .38; }
+  body[data-state="success"]     { --scene-wash-op: 1;   --scene-aurora-op: .82; --scene-band-op: .72; }
+  body[data-state="error"]       { --scene-wash-op: .78; --scene-aurora-op: .52; --scene-band-op: .42; }
+  body[data-state="cancelled"]   { --scene-wash-op: .28; --scene-aurora-op: .18; --scene-band-op: .18; }
+
+  /* The glass panel is the expensive part when the scene moves behind it.
+     Lite mode drops the two biggest continuous layers and gives the blur less
+     work; the page script enables it when frames start slipping. */
+  body.scene-lite .scene-bands,
+  body.scene-lite .scene-aurora { opacity: .12; }
+  body.scene-lite .scene-bands i,
+  body.scene-lite .scene-flow::before,
+  body.scene-lite .scene-aurora { animation-play-state: paused; }
+  body.scene-lite .app-wrap { -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+
+  @media (max-width: 760px) {
+    .scene-voice { display: none; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .scene-wash i, .scene-aurora, .scene-bands i, .scene-sweep,
+    .scene-rings, .scene-pulse, .scene-encoder, .scene-flow::before,
+    .scene-voice i, .scene-seal, .scene-crack, .scene-bloom {
+      animation: none !important;
+    }
+    .scene-voice, .scene-sweep, .scene-rings, .scene-pulse, .scene-flow,
+    .scene-encoder, .scene-bloom { display: none; }
+    .scene-depth { transform: none; transition: none; }
+    .scene-tide { transition: none; }
+  }
+
+  /* Scrollbars: Chromium's default is a light slab that cuts across the glass
+     panel and looks pasted on. Derive a thin one from the ink instead. */
+  html {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--vitra-color-text-primary) 22%, transparent) transparent;
+  }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--vitra-color-text-primary) 22%, transparent);
+    border: 2px solid transparent; border-radius: 999px; background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--vitra-color-text-primary) 38%, transparent);
+    border: 2px solid transparent; background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-corner { background: transparent; }
 
   /* Decoration layer — behind the panel, so particles stop landing on text. */
   #fxLayer { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
@@ -125,6 +609,12 @@
      progress bar and cares whether it moves smoothly. Pausing beats removing:
      a paused animation stops ticking, and nothing has to be respawned after. */
   #fxLayer.paused .vitra-particle { animation-play-state: paused; }
+  /* The particles were the only thing that stopped during a job. The three
+     80px-blur orbs and the full-screen mesh gradient kept repainting behind a
+     16px backdrop-filter — exactly when whisper wants every core. Pausing the
+     whole decoration is what the comment above always claimed happened. */
+  #fxLayer.paused .vitra-glow-orb { animation-play-state: paused; }
+  body.fx-paused .vitra-gradient-bg { animation-play-state: paused; }
 
   /* Asked the OS, not guessed. Someone who set "show animations" off did so for
      a reason, and a drifting particle field is the definition of decorative. */
@@ -149,6 +639,39 @@
     border-radius: 22px; padding: 22px 26px 18px;
     -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);
     box-shadow: var(--panel-sh);
+    transition: border-color 650ms var(--ease-out), box-shadow 650ms var(--ease-out);
+  }
+  body[data-running="1"] .app-wrap {
+    border-color: hsl(var(--state-h) var(--state-s) var(--state-l) / .34);
+    box-shadow: var(--panel-sh), 0 0 42px hsl(var(--state-h) var(--state-s) var(--state-l) / .08);
+  }
+  body[data-state="success"] .app-wrap {
+    border-color: color-mix(in srgb, var(--ok-fg) 35%, var(--panel-bd));
+  }
+  body[data-state="error"] .app-wrap {
+    border-color: color-mix(in srgb, var(--bad-fg) 40%, var(--panel-bd));
+  }
+  /* A 2px line at the top of the panel. It follows the same width as the bar,
+     so the whole window carries the job's pulse even when the progress card is
+     below the fold. Analyzing has no percentage: it scans instead. */
+  .job-line {
+    position: absolute; top: 0; left: 24px; right: 24px; height: 2px;
+    border-radius: 0 0 3px 3px; pointer-events: none; z-index: 3;
+    background: hsl(var(--state-h) var(--state-s) var(--state-l));
+    opacity: 0; transform: scaleX(0); transform-origin: left center;
+    transition: transform .4s linear, opacity .3s var(--ease-out),
+                background .5s var(--ease-out);
+    box-shadow: 0 0 14px hsl(var(--state-h) var(--state-s) var(--state-l) / .45);
+  }
+  body[data-running="1"] .job-line { opacity: .8; }
+  body[data-state="analyzing"] .job-line {
+    animation: job-scan 1.5s ease-in-out infinite;
+    opacity: 1;
+  }
+  @keyframes job-scan {
+    0%   { transform: scaleX(.04); opacity: .35; }
+    50%  { transform: scaleX(.82); opacity: 1; }
+    100% { transform: scaleX(.04); opacity: .35; }
   }
 
   /* --- header ---------------------------------------------------------- */
@@ -159,6 +682,20 @@
     background: linear-gradient(135deg, var(--vitra-color-accent), var(--fx-2));
     display: flex; align-items: center; justify-content: center;
     color: var(--on-accent); flex-shrink: 0;
+    position: relative;
+  }
+  .logo-icon::after {
+    content: ''; position: absolute; inset: -4px; border-radius: 16px;
+    border: 1px solid hsl(var(--state-h) var(--state-s) var(--state-l) / .55);
+    opacity: 0; transform: scale(.96); pointer-events: none;
+  }
+  body[data-running="1"] .logo-icon::after {
+    animation: logo-ring 2.4s var(--ease-out) infinite;
+  }
+  @keyframes logo-ring {
+    0%   { opacity: .55; transform: scale(1); }
+    70%  { opacity: 0;   transform: scale(1.32); }
+    100% { opacity: 0;   transform: scale(1.32); }
   }
   /* Vitra's gradient text pins its saturation at 85%, so the neutral family's
      near-grey hue came out a saturated blue -- the one place the accent tokens
@@ -186,9 +723,12 @@
   .theme-chip.active { border-color: var(--vitra-color-text-primary); }
   .theme-chip[data-accent="green"]   { background: hsl(158 72% 52%); }
   .theme-chip[data-accent="purple"]  { background: hsl(272 66% 66%); }
-  /* Half black, half white: the neutral swatch has to show both halves of what
-     it does, and a single grey circle would read as "disabled". */
-  .theme-chip[data-accent="neutral"] { background: linear-gradient(135deg, #f2f5f6 0 50%, #16181c 50% 100%); }
+  /* A light-to-dark grey ramp, not a single grey circle (which reads as
+     "disabled") and not a black/white split (which read as a broken swatch at
+     22px and shouted louder than the two accent dots beside it). */
+  .theme-chip[data-accent="neutral"] {
+    background: linear-gradient(135deg, #f4f7f8 0%, #9aa4a9 52%, #23272b 100%);
+  }
   .theme-picker + .theme-picker { margin-top: 9px; }
   .theme-chip[data-theme="dark"]  { background: #16181c; }
   .theme-chip[data-theme="light"] { background: #f2f5f6; }
@@ -201,7 +741,7 @@
     background: var(--field-bg); color: var(--vitra-color-text-secondary);
     border: 1px solid var(--card-bd); transition: color .2s, border-color .2s;
   }
-  .icon-btn:hover { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .icon-btn:hover { border-color: var(--accent-ink); color: var(--accent-ink); }
 
   .set-section { margin-bottom: 20px; }
   .set-section h4 {
@@ -229,10 +769,10 @@
     color: var(--vitra-color-text-secondary); border: 1px solid var(--card-bd);
     transition: background .2s, color .2s, border-color .2s;
   }
-  .src-tab:hover { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .src-tab:hover { border-color: var(--accent-ink); color: var(--accent-ink); }
   .src-tab.active {
     background: color-mix(in srgb, var(--vitra-color-accent) 18%, transparent);
-    border-color: var(--vitra-color-accent); color: var(--vitra-color-accent);
+    border-color: var(--vitra-color-accent); color: var(--accent-ink);
   }
 
   .file-row { display: none; grid-template-columns: 1fr auto; gap: 10px; margin-bottom: 14px; }
@@ -259,8 +799,8 @@
     transition: border-color .2s ease, box-shadow .2s ease;
   }
   .url-row input:focus {
-    border-color: var(--vitra-color-accent);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--vitra-color-accent) 24%, transparent);
+    border-color: var(--accent-ink);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-ink) 24%, transparent);
   }
   .url-row input::placeholder { color: var(--faint); }
   .url-clear {
@@ -271,7 +811,7 @@
   }
   .url-clear:hover { background: var(--card-bg); color: var(--vitra-color-text-primary); }
   .url-clear:focus-visible {
-    outline: 2px solid var(--vitra-color-accent); outline-offset: 1px;
+    outline: 2px solid var(--accent-ink); outline-offset: 1px;
   }
   .url-clear[hidden] { display: none; }
   .url-row .analyze-btn {
@@ -279,13 +819,24 @@
     background: var(--card-bg); color: var(--vitra-color-text-primary);
     border: 1px solid var(--card-bd);
   }
-  .url-row .analyze-btn:hover:not(:disabled) { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .url-row .analyze-btn:hover:not(:disabled) { border-color: var(--accent-ink); color: var(--accent-ink); }
   .url-row .analyze-btn:disabled { opacity: .55; }
 
   /* --- surfaces --------------------------------------------------------- */
   .panel {
     background: var(--card-bg); border: 1px solid var(--card-bd);
     border-radius: 14px; margin-bottom: 12px;
+  }
+  /* Cards used to appear by flipping display:none to block, which teleports
+     the layout. The fade and 4px rise make the change read as one action
+     without animating height (and without the jank that comes with it). */
+  @keyframes card-in {
+    from { opacity: 0; transform: translateY(4px); }
+    to   { opacity: 1; transform: none; }
+  }
+  .info-card.visible, .pl-card.visible, .progress-card.visible,
+  .error-msg.visible {
+    animation: card-in var(--dur-card) var(--ease-out);
   }
 
   .info-card { display: none; overflow: hidden; }
@@ -325,7 +876,7 @@
     background: var(--field-bg); color: var(--vitra-color-text-primary);
     border: 1px solid var(--card-bd); font-size: 12.5px; outline: none;
   }
-  .pl-filter:focus { border-color: var(--vitra-color-accent); }
+  .pl-filter:focus { border-color: var(--accent-ink); }
   .pl-filter::placeholder { color: var(--faint); }
   .pl-list { max-height: 296px; overflow-y: auto; padding: 4px 6px 6px; }
   .pl-row {
@@ -376,7 +927,7 @@
     color: var(--vitra-color-text-secondary); cursor: pointer;
     transition: background .2s, color .2s, border-color .2s; user-select: none;
   }
-  .q-chip:hover { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .q-chip:hover { border-color: var(--accent-ink); color: var(--accent-ink); }
   .q-chip.active {
     background: var(--vitra-color-accent); border-color: var(--vitra-color-accent);
     color: var(--on-accent);
@@ -393,13 +944,13 @@
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: 2px; user-select: none; padding: 0;
   }
-  .fmt-chip:hover:not(:disabled) { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .fmt-chip:hover:not(:disabled) { border-color: var(--accent-ink); color: var(--accent-ink); }
   .fmt-chip.active {
     background: color-mix(in srgb, var(--vitra-color-accent) 18%, transparent);
-    border-color: var(--vitra-color-accent); color: var(--vitra-color-accent);
+    border-color: var(--vitra-color-accent); color: var(--accent-ink);
   }
   .fmt-chip .fmt-ext  { font-size: 15px; font-weight: 800; letter-spacing: .5px; }
-  .fmt-chip .fmt-desc { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; opacity: .85; }
+  .fmt-chip .fmt-desc { font-size: 10.5px; text-transform: uppercase; letter-spacing: .6px; }
   .fmt-chip:disabled  { opacity: .4; cursor: default; }
 
   /* --- actions ---------------------------------------------------------- */
@@ -440,16 +991,68 @@
   /* --- progress --------------------------------------------------------- */
   .progress-card { display: none; padding: 12px 16px 14px; }
   .progress-card.visible { display: block; }
+  body[data-running="1"] .progress-card {
+    border-color: hsl(var(--state-h) var(--state-s) var(--state-l) / .32);
+    box-shadow: 0 0 0 1px hsl(var(--state-h) var(--state-s) var(--state-l) / .10),
+                0 12px 34px hsl(var(--state-h) var(--state-s) var(--state-l) / .09);
+  }
   /* Which job this bar belongs to. Another link can be analyzed while it runs,
      and then the card above is no longer the thing being downloaded. */
   .job-title { font-size: 12.5px; font-weight: 700; color: var(--vitra-color-text-secondary);
     margin-bottom: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .job-title:empty { display: none; }
-  .progress-card .vitra-progress-value { color: var(--vitra-color-text-primary); font-weight: 700; }
+  .progress-card .vitra-progress-value { color: var(--vitra-color-text-primary); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .progress-card .vitra-progress-bar {
+    position: relative; overflow: hidden;
+    background: hsl(var(--state-h) var(--state-s) var(--state-l));
+    transition: width .4s linear, background .5s var(--ease-out);
+  }
+  .progress-card .vitra-progress-bar::after {
+    content: ''; position: absolute; top: 0; bottom: 0; left: -45%; width: 40%;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,.42), transparent);
+    opacity: 0; transform: translateX(0); pointer-events: none;
+  }
+  body[data-running="1"] .progress-card .vitra-progress-bar::after {
+    opacity: 1; animation: bar-sheen 1.6s linear infinite;
+  }
+  @keyframes bar-sheen {
+    from { transform: translateX(0); }
+    to   { transform: translateX(360%); }
+  }
   .progress-stats { display: flex; margin-top: 6px; font-size: 12.5px; align-items: center; gap: 10px; }
-  .progress-stats .status { flex: 1; color: var(--vitra-color-text-secondary); }
-  .progress-stats .status.warn { color: var(--warn-fg); }
-  .progress-stats .speed-eta { color: var(--faint); font-size: 12px; white-space: nowrap; }
+  .progress-stats .status { flex: 1; display: flex; align-items: center; gap: 7px; color: var(--vitra-color-text-secondary); }
+  .progress-stats .status.warn, .progress-stats .status .warn { color: var(--warn-fg); }
+  .status-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    background: hsl(var(--state-h) var(--state-s) var(--state-l));
+    position: relative;
+  }
+  .status-dot::after {
+    content: ''; position: absolute; inset: 0; border-radius: 50%;
+    background: inherit; opacity: 0; transform: scale(1);
+  }
+  body[data-running="1"] .status-dot::after { animation: dot-ring 1.7s var(--ease-out) infinite; }
+  @keyframes dot-ring {
+    0%   { opacity: .45; transform: scale(1); }
+    100% { opacity: 0;   transform: scale(3.1); }
+  }
+  .state-wave { display: none; align-items: flex-end; gap: 2px; height: 12px; }
+  .state-wave i {
+    display: block; width: 2.5px; height: 100%; border-radius: 2px;
+    background: hsl(var(--state-h) var(--state-s) var(--state-l));
+    transform-origin: bottom; transform: scaleY(.35);
+  }
+  body[data-state="transcribing"] .state-wave { display: inline-flex; }
+  body[data-state="transcribing"] .state-wave i { animation: wave 1s ease-in-out infinite; }
+  body[data-state="transcribing"] .state-wave i:nth-child(2) { animation-delay: -0.18s; }
+  body[data-state="transcribing"] .state-wave i:nth-child(3) { animation-delay: -0.36s; }
+  body[data-state="transcribing"] .state-wave i:nth-child(4) { animation-delay: -0.12s; }
+  body[data-state="transcribing"] .state-wave i:nth-child(5) { animation-delay: -0.27s; }
+  @keyframes wave {
+    0%, 100% { transform: scaleY(.32); }
+    50%      { transform: scaleY(1); }
+  }
+  .progress-stats .speed-eta { color: var(--faint); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
   /* A full bar whose stripes keep marching reads as "still working". The
      striped/animated classes are added by JS while a job runs and taken off the
      moment it finishes, and the finished bar goes solid green so 100% and done
@@ -457,31 +1060,127 @@
   .progress-card.done .vitra-progress-bar { background: var(--ok-fg); }
   .progress-card.done .vitra-progress-value { color: var(--ok-fg); }
   .result-row { display: none; gap: 8px; margin-top: 12px; }
-  .result-row.visible { display: flex; }
+  .result-row.visible { display: flex; animation: result-in 240ms var(--ease-out); }
+  @keyframes result-in {
+    from { opacity: 0; transform: translateY(4px); }
+    to   { opacity: 1; transform: none; }
+  }
   .res-btn {
     height: 36px; padding: 0 16px; border-radius: 10px;
     font-size: 12.5px; font-weight: 600; cursor: pointer;
     background: var(--field-bg); color: var(--vitra-color-text-primary);
     border: 1px solid var(--card-bd);
   }
-  .res-btn:hover { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .res-btn:hover { border-color: var(--accent-ink); color: var(--accent-ink); }
 
   /* --- footer ----------------------------------------------------------- */
   .footer {
-    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    display: flex; flex-wrap: nowrap;
+    justify-content: space-between; align-items: center; gap: 12px;
     font-size: 12px; color: var(--faint); padding-top: 4px;
   }
-  .footer-left { display: flex; align-items: center; gap: 9px; }
-  .footer-link {
-    color: var(--faint); text-decoration: none; transition: color .2s; cursor: pointer;
-    background: none; border: none; padding: 0; font: inherit;
+  .footer-brand {
+    display: inline-flex; align-items: center; gap: 8px; min-width: 0;
+    padding: 4px 7px; margin-left: -7px; border-radius: 9px;
+    color: var(--faint); text-decoration: none;
+    font-size: 12px; font-weight: 700; letter-spacing: .15px;
+    transition: color .2s, background .2s, transform var(--dur-press) var(--ease-out);
   }
-  .footer-link:hover { color: var(--vitra-color-accent); }
-  .footer-sep { opacity: .35; }
-  .footer-link.ok { color: var(--ok-fg); }
-  /* The one thing in the footer that is asking to be clicked, so it is the one
-     thing there allowed to use the accent. */
-  .footer-link.update { color: var(--vitra-color-accent); font-weight: 600; }
+  .footer-brand img {
+    width: 18px; height: 18px; border-radius: 6px;
+    box-shadow: 0 2px 8px rgba(0,0,0,.28);
+  }
+  .footer-brand span {
+    background: linear-gradient(135deg, var(--vitra-color-text-primary), var(--accent-ink));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .footer-brand:hover { background: var(--card-bg); }
+  .footer-brand:active { transform: scale(.97); }
+  .footer-arrow {
+    opacity: .45;
+    transition: opacity .2s, transform .2s var(--ease-out);
+  }
+  .footer-brand:hover .footer-arrow { opacity: 1; transform: translate(1px, -1px); }
+  .footer-status {
+    display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0;
+    height: 28px; padding: 0 10px; border-radius: 999px;
+    font: inherit; font-size: 11px; font-weight: 600; cursor: pointer;
+    color: var(--faint); background: var(--field-bg);
+    border: 1px solid var(--card-bd);
+    transition: color .2s, border-color .2s, background .2s;
+  }
+  .footer-status:hover {
+    color: var(--vitra-color-text-primary);
+    border-color: var(--accent-ink);
+  }
+  .footer-dot {
+    width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+    background: var(--faint);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--faint) 12%, transparent);
+    transition: background .2s, box-shadow .2s;
+  }
+  .footer-status.ok {
+    color: var(--ok-fg); border-color: var(--ok-bd); background: var(--ok-bg);
+  }
+  .footer-status.ok .footer-dot {
+    background: var(--ok-fg);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok-fg) 16%, transparent),
+                0 0 10px var(--ok-fg);
+  }
+  /* The update entry lives in the header, not as one more footer link among
+     Open folder / Settings / DesvoSoft. It is the only header control that
+     asks to be clicked, so it gets the accent tint. */
+  .update-badge {
+    display: flex; align-items: center; gap: 7px;
+    height: 34px; padding: 0 12px; border-radius: 10px; cursor: pointer;
+    font-size: 12px; font-weight: 700; font-family: inherit;
+    background: color-mix(in srgb, var(--vitra-color-accent) 16%, transparent);
+    color: var(--accent-ink);
+    border: 1px solid color-mix(in srgb, var(--vitra-color-accent) 40%, transparent);
+    animation: badge-in 200ms var(--ease-out);
+    transition: transform var(--dur-press) var(--ease-out),
+                background .2s var(--ease-out);
+  }
+  .update-badge:hover { background: color-mix(in srgb, var(--vitra-color-accent) 24%, transparent); }
+  .update-badge[hidden] { display: none; }
+  .update-badge .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .update-badge[data-phase="downloading"] .dot {
+    width: 12px; height: 12px; background: transparent;
+    border: 2px solid currentColor; border-top-color: transparent;
+    animation: pl-spin .8s linear infinite;
+  }
+  @keyframes badge-in { from { opacity: 0; transform: translateY(-4px) scale(.96); } }
+
+  .update-panel { width: 540px; }
+  .update-meta { font-size: 12px; color: var(--faint); margin: 2px 0 10px; line-height: 1.5; }
+  .update-notes {
+    max-height: 190px; overflow: auto; white-space: pre-wrap;
+    font-size: 12.5px; line-height: 1.55; color: var(--vitra-color-text-secondary);
+    background: var(--field-bg); border: 1px solid var(--card-bd);
+    border-radius: 10px; padding: 10px 12px; margin-bottom: 14px;
+  }
+  .update-notes:empty { display: none; }
+  .update-bar {
+    height: 7px; border-radius: 4px; background: var(--card-bg);
+    overflow: hidden; margin: 10px 0 6px;
+  }
+  .update-bar > div {
+    height: 100%; width: 0; background: var(--vitra-color-accent);
+    transition: width .3s linear;
+  }
+  .update-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px; }
+  .update-actions .mini-btn, .update-actions a.mini-btn { height: 34px; display: inline-flex; align-items: center; text-decoration: none; }
+  .update-error {
+    font-size: 12.5px; line-height: 1.45; color: var(--bad-fg);
+    background: var(--bad-bg); border: 1px solid var(--bad-bd);
+    border-radius: 10px; padding: 9px 11px; margin-bottom: 12px;
+  }
+  .details-pre {
+    margin: 0; max-height: 55vh; overflow: auto; white-space: pre-wrap;
+    font: 12.5px/1.5 Consolas, monospace; color: var(--vitra-color-text-secondary);
+    background: var(--field-bg); border: 1px solid var(--card-bd);
+    border-radius: 10px; padding: 12px;
+  }
   .set-toggle { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
   .set-toggle input { margin: 3px 0 0; flex-shrink: 0; accent-color: var(--vitra-color-accent); }
   .btn-details {
@@ -517,13 +1216,14 @@
   .error-hint { flex-basis: 100%; font-size: 11.5px; color: var(--faint); line-height: 1.45; }
 
   .toast {
-    position: fixed; bottom: 26px; left: 50%; transform: translateX(-50%);
+    position: fixed; bottom: 26px; left: 50%; transform: translate(-50%, 8px);
     background: var(--vitra-color-bg); color: var(--vitra-color-text-primary);
     padding: 11px 22px; border-radius: 12px; font-size: 13px;
-    opacity: 0; transition: opacity .35s ease; pointer-events: none;
-    border: 1px solid var(--card-bd); box-shadow: var(--panel-sh); z-index: 100;
+    opacity: 0; transition: opacity .25s var(--ease-out), transform .25s var(--ease-out);
+    pointer-events: none;
+    border: 1px solid var(--card-bd); box-shadow: var(--panel-sh); z-index: 10000;
   }
-  .toast.show { opacity: 1; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
   .cookie-menu {
     position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
@@ -541,7 +1241,7 @@
     background: var(--field-bg); color: var(--vitra-color-text-primary);
     border: 1px solid var(--card-bd);
   }
-  .cookie-menu button:hover { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .cookie-menu button:hover { border-color: var(--accent-ink); color: var(--accent-ink); }
   .cookie-menu button.primary { background: var(--vitra-color-accent); color: var(--on-accent); border-color: transparent; }
   .cookie-menu .menu-note { font-size: 11px; color: var(--faint); margin-top: 12px; text-align: center; line-height: 1.45; }
 
@@ -580,13 +1280,27 @@
     position: fixed; inset: 0; z-index: 9998;
     background: color-mix(in srgb, var(--vitra-color-bg) 70%, transparent);
     -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
+    animation: fade-in 160ms var(--ease-out);
   }
+  @keyframes fade-in { from { opacity: 0; } }
+  @keyframes fade-out { to { opacity: 0; } }
+  @keyframes modal-in {
+    from { opacity: 0; transform: translate(-50%, -50%) scale(.97); }
+    to   { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  }
+  @keyframes modal-out {
+    from { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+    to   { opacity: 0; transform: translate(-50%, -50%) scale(.98); }
+  }
+  .modal-backdrop.closing { animation: fade-out 150ms var(--ease-out) forwards; }
   .models-panel {
     position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
     z-index: 9999; width: 560px; max-width: 92vw; max-height: 86vh; overflow: auto;
     background: var(--vitra-color-bg); border: 1px solid var(--card-bd);
     border-radius: 16px; padding: 20px; box-shadow: var(--panel-sh);
+    animation: modal-in var(--dur-modal) var(--ease-out);
   }
+  .models-panel.closing { animation: modal-out 150ms var(--ease-out) forwards; }
   .models-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
   .models-head h3 { margin: 0; font-size: 15px; font-weight: 800; }
   .models-sub { font-size: 11.5px; color: var(--faint); line-height: 1.5; margin-bottom: 14px; }
@@ -605,7 +1319,7 @@
     cursor: pointer; background: var(--card-bg); color: var(--vitra-color-text-primary);
     border: 1px solid var(--card-bd); white-space: nowrap;
   }
-  .mini-btn:hover:not(:disabled) { border-color: var(--vitra-color-accent); color: var(--vitra-color-accent); }
+  .mini-btn:hover:not(:disabled) { border-color: var(--accent-ink); color: var(--accent-ink); }
   .mini-btn:disabled { opacity: .5; cursor: default; }
   .mini-btn.danger { color: var(--bad-fg); border-color: var(--bad-bd); }
   .mini-btn.primary { background: var(--vitra-color-accent); color: var(--on-accent); border-color: transparent; }
@@ -614,25 +1328,187 @@
     padding: 2px 7px; border-radius: 20px;
     background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-bd);
   }
-  .model-pct { font-size: 12px; font-weight: 700; color: var(--vitra-color-accent); min-width: 38px; text-align: right; }
+  .model-pct { font-size: 12px; font-weight: 700; color: var(--accent-ink); min-width: 38px; text-align: right; }
   .tag.muted { background: var(--card-bg); color: var(--faint); border-color: var(--card-bd); }
   .gpu-pick { margin: -2px 0 8px; padding: 0 2px; }
   .gpu-pick-label { display: block; font-size: 11px; color: var(--faint); margin-bottom: 6px; }
   .model-bar { grid-column: 1 / -1; height: 5px; border-radius: 3px; background: var(--card-bg); overflow: hidden; }
   .model-bar > div { height: 100%; width: 0; background: var(--vitra-color-accent); transition: width .3s; }
 
+  /* --- press feedback -----------------------------------------------------
+     A desktop app still has a mouse. Every clickable surface gets the same
+     120ms 0.97 press so the control answers the click instead of waiting for
+     the request. Text links are deliberately excluded. */
+  .btn-go, .btn-cancel, .mini-btn, .res-btn, .q-chip, .fmt-chip, .src-tab,
+  .analyze-btn, .icon-btn, .update-badge, .theme-chip, .fix-btn, .opt-card {
+    transition: transform var(--dur-press) var(--ease-out),
+                background .2s var(--ease-out),
+                color .2s var(--ease-out),
+                border-color .2s var(--ease-out);
+  }
+  .btn-go:active:not(:disabled), .btn-cancel:active:not(:disabled),
+  .mini-btn:active:not(:disabled), .res-btn:active:not(:disabled),
+  .q-chip:active, .fmt-chip:active:not(:disabled),
+  .src-tab:active:not(:disabled), .analyze-btn:active:not(:disabled),
+  .icon-btn:active, .update-badge:active, .fix-btn:active:not(:disabled),
+  .opt-card:active:not(:disabled) {
+    transform: scale(.97);
+  }
+  .theme-chip:active { transform: scale(1.08); }
+
+  .btn-spinner {
+    width: 13px; height: 13px; border-radius: 50%; display: inline-block;
+    border: 2px solid currentColor; border-top-color: transparent;
+    animation: pl-spin .7s linear infinite; vertical-align: -2px;
+    margin-right: 8px;
+  }
+  .analyze-btn { display: inline-flex; align-items: center; justify-content: center; }
+
+  /* One divider per section boundary. Six sections of dense controls read as
+     a wall without them. */
+  .set-section + .set-section {
+    border-top: 1px solid var(--card-bd);
+    padding-top: 16px; margin-top: 16px;
+  }
+  .model-meta, .models-sub, .opt-card .oc-sub, .ob-note { font-size: 12px; }
+
+  /* --- queue + history ---------------------------------------------------- */
+  .queue-btn { position: relative; }
+  .queue-count {
+    position: absolute; top: -5px; right: -5px; min-width: 16px; height: 16px;
+    padding: 0 4px; border-radius: 8px; background: var(--vitra-color-accent);
+    color: var(--on-accent); font-size: 9.5px; font-weight: 800; line-height: 16px;
+    text-align: center;
+  }
+  .queue-count[hidden] { display: none; }
+  .also-set { display: flex; flex-direction: column; gap: 4px; }
+  .queue-modal { width: 620px; }
+  .queue-text {
+    width: 100%; min-height: 82px; resize: vertical; padding: 9px 11px;
+    border-radius: 10px; border: 1px solid var(--card-bd);
+    background: var(--field-bg); color: var(--vitra-color-text-primary);
+    font: 12.5px/1.5 inherit; outline: none;
+  }
+  .queue-text:focus { border-color: var(--accent-ink); }
+  .queue-summary { font-size: 12px; color: var(--faint); margin: 6px 0 12px; line-height: 1.5; }
+  .queue-list { max-height: 290px; overflow-y: auto; margin-bottom: 12px; }
+  .queue-row {
+    display: grid; grid-template-columns: 22px minmax(0, 1fr) auto auto;
+    gap: 8px; align-items: center; padding: 7px 8px; border-radius: 9px;
+    font-size: 12.5px; border-bottom: 1px solid var(--card-bd);
+  }
+  .queue-row:last-child { border-bottom: 0; }
+  .queue-row.running { background: color-mix(in srgb, var(--vitra-color-accent) 10%, transparent); }
+  .queue-idx { color: var(--faint); font-variant-numeric: tabular-nums; text-align: right; }
+  .queue-main { min-width: 0; }
+  .queue-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .queue-meta { font-size: 11px; color: var(--faint); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .queue-state { font-size: 10.5px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; color: var(--faint); }
+  .queue-state.done { color: var(--ok-fg); }
+  .queue-state.error, .queue-state.blocked { color: var(--bad-fg); }
+  .queue-state.running { color: var(--accent-ink); }
+  .queue-actions { display: flex; gap: 4px; align-items: center; }
+  .queue-actions .mini-btn { height: 25px; padding: 0 8px; font-size: 10.5px; }
+  .history-modal { width: 640px; }
+  .history-list { max-height: 48vh; overflow-y: auto; margin-bottom: 12px; }
+  .history-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px;
+    align-items: center; padding: 9px 10px; border-bottom: 1px solid var(--card-bd);
+  }
+  .history-row:last-child { border-bottom: 0; }
+  .history-title { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .history-meta { font-size: 11.5px; color: var(--faint); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .history-meta.bad { color: var(--bad-fg); }
+  .history-actions { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+  .history-actions .mini-btn { height: 25px; padding: 0 8px; font-size: 10.5px; }
+  .history-empty { padding: 24px 8px; text-align: center; font-size: 12.5px; color: var(--faint); }
+
   /* Vitra's glass card is a fixed white wash — invisible on light themes. */
   .vitra-card-glass { background: var(--card-bg); border-color: var(--card-bd); }
 
-  @media (max-width: 720px) {
-    .app-wrap { padding: 18px 16px 14px; }
-    .opt-row { grid-template-columns: 1fr; gap: 6px; }
-    .opt-label { text-align: left; }
-    .opt-note { grid-column: 1; }
-    /* Shrink the thumbnail rather than stacking it — a full-width thumb costs
-       more vertical room than the whole options panel at the minimum size. */
-    .thumb-wrap { width: 128px; height: 72px; }
-    .info-body .title { font-size: 15px; }
+  /* --- main layout grid -------------------------------------------------
+     The window is wider than it is tall, so the old single column wasted half
+     of it and pushed the progress card below the fold. URL/info/options live
+     on the left, the primary action and progress rail on the right. The grid
+     is what lets the whole main screen fit at 940x900 and at the 700x620
+     minimum without a page scroll; only Settings keeps its own scroll. */
+  .app-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "header"
+      "tabs"
+      "url"
+      "error"
+      "stage"
+      "playlist"
+      "options"
+      "dock"
+      "footer";
+    row-gap: 10px;
+    align-items: start;
+  }
+  .app-header { grid-area: header; margin-bottom: 0; }
+  .source-tabs { grid-area: tabs; margin-bottom: 0; }
+  .url-row, .file-row { grid-area: url; margin-bottom: 0; }
+  .error-msg { grid-area: error; margin-bottom: 0; }
+  /* The info card and the progress card share one full-width stage. Only one
+     is visible at a time: the progress card replaces the info while it owns
+     the screen, so neither leaves an empty column behind. */
+  .info-card { grid-area: stage; }
+  .progress-card { grid-area: stage; margin-bottom: 0; }
+  .options { grid-area: options; }
+  .pl-card { grid-area: playlist; }
+  .side-rail { display: contents; }
+  .actions-row { grid-area: dock; margin-bottom: 0; }
+  .actions-row .btn-go { flex: 1; }
+  .actions-row .btn-cancel { flex: 0 0 120px; }
+  .footer { grid-area: footer; }
+  .app-wrap > .panel { margin-bottom: 0; }
+  /* The progress card takes the stage over. A modern WebView2 supports :has;
+     the app already requires color-mix, so this is the same baseline. */
+  body:has(.progress-card.visible) .info-card.visible { display: none; }
+  .progress-card .vitra-progress-container { max-width: none; }
+  .progress-card .progress-stats { flex-wrap: wrap; row-gap: 4px; }
+  .progress-card .result-row { flex-wrap: wrap; }
+  .progress-card .res-btn { flex: 1 1 0; padding: 0 14px; }
+
+  @media (max-width: 760px) {
+    body { padding: 10px 12px; }
+    .app-wrap {
+      row-gap: 7px; padding: 14px 14px 12px;
+    }
+    .opt-row { grid-template-columns: 62px minmax(0, 1fr); gap: 6px; }
+    .opt-label { text-align: right; font-size: 9.5px; letter-spacing: .5px; }
+    .options { padding: 8px 10px; gap: 6px; }
+    .fmt-chip { height: 46px; }
+    .fmt-chip .fmt-ext { font-size: 13px; }
+    .fmt-chip .fmt-desc { font-size: 9px; }
+    .q-chip { padding: 4px 8px; font-size: 10.5px; }
+    .chip-set { gap: 4px; }
+    #qualityChips {
+      flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+      padding-bottom: 2px;
+    }
+    #qualityChips .q-chip { flex: 0 0 auto; white-space: nowrap; }
+    #qualityChips::-webkit-scrollbar { display: none; }
+    .opt-note, #alsoNote, #transcriptHint, #tsExample { display: none; }
+    .info-inner { padding: 9px 10px; gap: 10px; }
+    .thumb-wrap { width: 96px; height: 54px; }
+    .info-body .title { font-size: 13px; }
+    .info-body .channel { display: none; }
+    .info-body .meta { font-size: 10.5px; }
+    .clip-time { width: 58px; padding: 4px 6px; font-size: 11px; }
+    .clip-toggle { font-size: 11.5px; gap: 5px; }
+    .side-rail .progress-card { padding: 9px 11px 10px; }
+    .job-title { font-size: 11px; margin-bottom: 6px; }
+    .progress-stats { font-size: 11px; gap: 6px; }
+    .progress-stats .speed-eta { font-size: 10.5px; }
+    .res-btn { height: 30px; font-size: 10.5px; }
+    .footer { flex-wrap: nowrap; gap: 8px; padding-top: 2px; }
+    .footer-brand { font-size: 11px; gap: 6px; padding: 3px 4px; }
+    .footer-brand img { width: 16px; height: 16px; }
+    .footer-status { font-size: 10px; padding: 4px 8px; gap: 5px; }
     .pl-row { grid-template-columns: auto 26px minmax(0, 1fr) auto 18px; }
     .pl-thumb { display: none; }
     .pl-err { grid-column: 3 / -1; }
@@ -640,9 +1516,26 @@
   }
 </style>
 </head>
-<body>
+<body data-state="idle" data-running="0">
 
 <div class="vitra-gradient-bg"></div>
+<div class="state-layer" id="stateLayer" aria-hidden="true">
+  <div class="scene-depth">
+    <div class="scene-aurora"></div>
+    <div class="scene-wash"><i></i><i></i><i></i></div>
+  </div>
+  <div class="scene-bands"><i></i><i></i><i></i></div>
+  <div class="scene-flow"></div>
+  <div class="scene-rings"></div>
+  <div class="scene-pulse" id="scenePulse"></div>
+  <div class="scene-sweep"></div>
+  <div class="scene-encoder"></div>
+  <div class="scene-voice" id="sceneVoice"></div>
+  <div class="scene-tide"></div>
+  <div class="scene-bloom"></div>
+  <div class="scene-seal"></div>
+  <div class="scene-crack"></div>
+</div>
 <div id="fxLayer">
   <div class="vitra-glow-orb vitra-glow-orb-1" style="top:-10%;left:-5%"></div>
   <div class="vitra-glow-orb vitra-glow-orb-2" style="bottom:-15%;right:-5%"></div>
@@ -650,12 +1543,17 @@
 </div>
 
 <div class="app-wrap">
+  <div class="job-line" id="jobLine" aria-hidden="true"></div>
 
   <div class="app-header">
     <div class="logo-group">
       <div class="logo-icon">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
-          <path d="M10 9l5 3-5 3V9z"/><rect x="3" y="5" width="18" height="14" rx="4"/>
+        <svg width="42" height="42" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <path d="M17 17.5 32 32.5 47 17.5" stroke="currentColor" stroke-width="7"
+                stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M32 30.5V40.5" stroke="currentColor" stroke-width="7"
+                stroke-linecap="round"/>
+          <path d="M24 40h16l-8 11z" fill="currentColor"/>
         </svg>
       </div>
       <div>
@@ -664,6 +1562,24 @@
       </div>
     </div>
     <div class="header-right">
+      <button type="button" id="historyLink" class="icon-btn" title="History" aria-label="History">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>
+        </svg>
+      </button>
+      <button type="button" id="queueBtn" class="icon-btn queue-btn" title="Download queue"
+              aria-label="Download queue">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+        </svg>
+        <span class="queue-count" id="queueCount" hidden>0</span>
+      </button>
+      <button type="button" id="updateBadge" class="update-badge" hidden
+              aria-label="Update available">
+        <span class="dot"></span><span class="label">Update</span>
+      </button>
       <button type="button" id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
              stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -682,7 +1598,7 @@
 
   <div class="url-row" id="urlRow">
     <div class="url-field">
-      <input id="urlInput" type="text" placeholder="Paste a link, or type what to search for..." autofocus>
+      <input id="urlInput" type="text" aria-label="YouTube link or search text" placeholder="Paste a link, or type what to search for..." autofocus>
       <button class="url-clear" id="urlClear" type="button" aria-label="Clear the link" title="Clear the link" hidden>&times;</button>
     </div>
     <button class="analyze-btn" id="analyzeBtn">Analyze</button>
@@ -744,6 +1660,28 @@
       </div>
     </div>
 
+    <div class="opt-row" id="alsoRow">
+      <span class="opt-label">Transcript</span>
+      <div class="also-set">
+        <label class="clip-toggle">
+          <input type="checkbox" id="alsoTxt">
+          Also save a transcript
+        </label>
+        <span class="opt-note" id="alsoNote">Runs on the downloaded file, so the audio is not fetched twice.</span>
+      </div>
+    </div>
+
+    <div class="opt-row" id="mp3Row">
+      <span class="opt-label">MP3 tags</span>
+      <div class="also-set">
+        <label class="clip-toggle">
+          <input type="checkbox" id="mp3Tags" checked>
+          Title, artist and cover art
+        </label>
+        <span class="opt-note">Written into the file, visible in any player.</span>
+      </div>
+    </div>
+
     <div class="opt-row" id="qualityRow">
       <span class="opt-label">Quality</span>
       <div class="chip-set" id="qualityChips" role="radiogroup" aria-label="Quality"></div>
@@ -792,53 +1730,56 @@
     </div>
   </div>
 
-  <div class="actions-row" id="actionsRow">
-    <button class="btn-go" id="downloadBtn" disabled>Download</button>
-    <button class="btn-cancel" id="cancelBtn">Cancel</button>
-  </div>
+  <div class="side-rail">
+    <div class="actions-row" id="actionsRow">
+      <button class="btn-go" id="downloadBtn" disabled>Download</button>
+      <button class="btn-cancel" id="cancelBtn">Cancel</button>
+    </div>
 
-  <div id="progressCard" class="panel progress-card">
-    <div class="job-title" id="jobTitle"></div>
-    <div class="vitra-progress-container">
-      <div class="vitra-progress vitra-progress-lg">
-        <div class="vitra-progress-bar" id="barFill" style="width:0%"></div>
+    <div id="progressCard" class="panel progress-card">
+      <div class="job-title" id="jobTitle"></div>
+      <div class="vitra-progress-container">
+        <div class="vitra-progress vitra-progress-lg" id="progressBar"
+             role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="vitra-progress-bar" id="barFill" style="width:0%"></div>
+        </div>
+        <span class="vitra-progress-value" id="pctText"></span>
       </div>
-      <span class="vitra-progress-value" id="pctText"></span>
-    </div>
-    <div class="progress-stats">
-      <span class="status" id="statusText">Ready</span>
-      <span class="speed-eta" id="speedText"></span>
-    </div>
-    <div class="result-row" id="resultRow">
-      <button class="res-btn" id="openFileBtn">Open file</button>
-      <button class="res-btn" id="revealBtn">Show in folder</button>
+      <div class="progress-stats">
+        <span class="status">
+          <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+          <span id="statusText">Ready</span>
+        </span>
+        <span class="state-wave" id="stateWave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="speed-eta" id="speedText"></span>
+      </div>
+      <div class="result-row" id="resultRow">
+        <button class="res-btn" id="openFileBtn">Open file</button>
+        <button class="res-btn" id="openTranscriptBtn" style="display:none">Open transcript</button>
+        <button class="res-btn" id="revealBtn">Show in folder</button>
+      </div>
     </div>
   </div>
 
   <div class="footer">
-    <div class="footer-left">
-      <button type="button" class="footer-link" id="openFolderLink" title="Open downloads folder">Open folder</button>
-      <span class="footer-sep">|</span>
-      <button type="button" class="footer-link" id="settingsLink" title="Settings">Settings</button>
-      <span class="footer-sep">|</span>
-      <button type="button" class="footer-link" id="cookieLink">YouTube: not connected</button>
-      <span class="footer-sep">|</span>
-      <a class="footer-link" href="https://github.com/DesvoSoft" target="_blank">DesvoSoft</a>
-      <span class="update-group" id="updateGroup" hidden>
-        <span class="footer-sep">|</span>
-        <a class="footer-link update" id="updateLink" target="_blank"></a>
-      </span>
-      <span class="details-group" id="detailsGroup" style="display:none">
-        <span class="footer-sep">|</span>
-        <button id="detailsBtn" class="btn-details">Details</button>
-      </span>
-    </div>
-    <div class="kbd-hint" id="kbdHint"><kbd>Enter</kbd> <span id="kbdVerb">analyze</span> <span class="footer-sep">·</span> <kbd>Ctrl</kbd>+<kbd>V</kbd> paste</div>
+    <a class="footer-brand" href="https://github.com/DesvoSoft" target="_blank" rel="noopener"
+       title="DesvoSoft on GitHub">
+      <img src="/static/icon.svg" width="18" height="18" alt="">
+      <span>DesvoSoft</span>
+      <svg class="footer-arrow" width="11" height="11" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M7 17L17 7M9 7h8v8"/>
+      </svg>
+    </a>
+    <button type="button" class="footer-status" id="cookieLink" title="YouTube connection">
+      <span class="footer-dot" aria-hidden="true"></span>
+      <span id="cookieText">YouTube: not connected</span>
+    </button>
   </div>
 
 </div>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script src="/static/vitra/vitra.min.js"></script>
 <script>
@@ -865,6 +1806,55 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // The voice layer is built here instead of 28 hand-written <i> tags. Each
+  // bar gets its own duration and negative delay, so the waveform never reads
+  // as one row of metronomes; the CSS only decides when the whole layer shows.
+  const SCENE = document.getElementById('stateLayer');
+  const SCENE_VOICE = document.getElementById('sceneVoice');
+  if (SCENE_VOICE && !REDUCED_MOTION) {
+    for (let i = 0; i < 18; i++) {
+      const bar = document.createElement('i');
+      bar.style.animationDuration = (0.78 + (i % 7) * 0.11 + (i % 3) * 0.05).toFixed(2) + 's';
+      bar.style.animationDelay = (-((i * 0.13) % 1.6)).toFixed(2) + 's';
+      SCENE_VOICE.appendChild(bar);
+    }
+  }
+
+  // A few pixels of pointer parallax make the colour field feel like it has
+  // depth. It is deliberately tiny: this is a background, not a toy.
+  let scenePX = 0, scenePY = 0, sceneRaf = 0;
+  if (SCENE && !REDUCED_MOTION) {
+    window.addEventListener('pointermove', (e) => {
+      scenePX = (e.clientX / window.innerWidth - .5) * 2;
+      scenePY = (e.clientY / window.innerHeight - .5) * 2;
+      if (sceneRaf) return;
+      sceneRaf = requestAnimationFrame(() => {
+        SCENE.style.setProperty('--mx', scenePX.toFixed(3));
+        SCENE.style.setProperty('--my', scenePY.toFixed(3));
+        sceneRaf = 0;
+      });
+    }, { passive: true });
+    window.addEventListener('pointerleave', () => {
+      SCENE.style.setProperty('--mx', '0');
+      SCENE.style.setProperty('--my', '0');
+    });
+  }
+
+  // At the 700px minimum the language and timestamp rows are wider than their
+  // column. The page must not scroll, so those rows scroll sideways; a vertical
+  // wheel over them becomes horizontal, which is the only obvious gesture on a
+  // desktop with no visible scrollbar.
+  for (const id of ['qualityChips', 'langChips', 'tsChips']) {
+    const row = document.getElementById(id);
+    if (!row) continue;
+    row.addEventListener('wheel', (e) => {
+      if (row.scrollWidth <= row.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      e.preventDefault();
+      row.scrollLeft += e.deltaY;
+    }, { passive: false });
+  }
+
 
   // Per-session token, handed over in the page URL by main.py. Every /api/ call
   // must carry it; without it the server answers 403.
@@ -878,7 +1868,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const URL_INPUT    = $('urlInput');
   const URL_CLEAR    = $('urlClear');
   const ANALYZE_BTN  = $('analyzeBtn');
-  const KBD_VERB     = $('kbdVerb');
+
   const ERROR_MSG    = $('errorMsg');
   const ERROR_TEXT   = $('errorText');
   const ERROR_ACTIONS= $('errorActions');
@@ -929,11 +1919,1178 @@ document.addEventListener('DOMContentLoaded', () => {
   const RESULT_ROW   = $('resultRow');
   const OPEN_FILE_BTN= $('openFileBtn');
   const REVEAL_BTN   = $('revealBtn');
-  const DETAILS_BTN  = $('detailsBtn');
-  const DETAILS_GROUP= $('detailsGroup');
+
   const TOAST        = $('toast');
   const COOKIE_LINK  = $('cookieLink');
+  const COOKIE_TEXT  = $('cookieText');
   const COOKIE_INPUT = $('cookieInput');
+  const UPDATE_BADGE = $('updateBadge');
+  const PROGRESS_BAR = $('progressBar');
+  const JOB_LINE     = $('jobLine');
+  const APP_WRAP     = document.querySelector('.app-wrap');
+  const QUEUE_BTN    = $('queueBtn');
+  const QUEUE_COUNT  = $('queueCount');
+  const ALSO_ROW     = $('alsoRow');
+  const ALSO_TXT     = $('alsoTxt');
+  const ALSO_NOTE    = $('alsoNote');
+  const MP3_ROW      = $('mp3Row');
+  const MP3_TAGS     = $('mp3Tags');
+  const OPEN_TRANSCRIPT_BTN = $('openTranscriptBtn');
+  const HISTORY_LINK = $('historyLink');
+
+  /* ---- activity state ----------------------------------------------------
+     One attribute drives the ambient layer, the top line, the progress bar,
+     the logo ring and the status dot. Keeping it in one place is what makes
+     "downloading" and "transcribing" feel like different modes instead of the
+     same spinner with a different label. */
+  const ACTIVE_STATES = new Set(['analyzing', 'downloading', 'converting', 'transcribing']);
+  let appStateTimer = null;
+
+  function setAppState(state) {
+    const next = state || 'idle';
+    if (appStateTimer) { clearTimeout(appStateTimer); appStateTimer = null; }
+    document.body.dataset.state = next;
+    document.body.dataset.running = ACTIVE_STATES.has(next) ? '1' : '0';
+    // One ring per mode change. The hue already slides over 900ms; without a
+    // shape travelling with it the change read as a slow colour drift.
+    if (ACTIVE_STATES.has(next)) {
+      const pulse = document.getElementById('scenePulse');
+      if (pulse) {
+        pulse.classList.remove('fire');
+        void pulse.offsetWidth;
+        pulse.classList.add('fire');
+      }
+    }
+    // A finished job leaves --p at 1. Without this, analyzing the next link
+    // would show the last job's tide at full height while there is no progress.
+    if (next === 'idle' || next === 'analyzing' || next === 'error'
+        || next === 'cancelled') {
+      document.body.style.setProperty('--p', '0');
+    }
+    if (next === 'idle' && JOB_LINE) {
+      JOB_LINE.style.transform = 'scaleX(0)';
+    }
+    if (next === 'success' || next === 'error' || next === 'cancelled') {
+      appStateTimer = setTimeout(() => setAppState('idle'),
+        next === 'cancelled' ? 2600 : 4600);
+    }
+  }
+  // The devserver and the CDP QA drive the real state machine through this.
+  window._y2obiState = setAppState;
+  setAppState('idle');
+
+  /* ---- updates ----------------------------------------------------------
+     The state lives on the server (and in config.json) so a restart inside the
+     24-hour window still shows what the last check found. This block only
+     mirrors it: the header badge is the nudge, the dialog is the decision, and
+     nothing is downloaded until the user asks. */
+  let updateInfo = null;
+  let updateBadgeTimer = null;
+  let updatePollTimer = null;
+  let modalDepth = 0;
+
+  function fmtUpdateWhen(ts) {
+    if (!ts) return 'never';
+    const d = new Date(ts * 1000);
+    const now = new Date();
+    const time = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+    if (d.toDateString() === now.toDateString()) return 'today at ' + time;
+    const y = new Date(now); y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return 'yesterday at ' + time;
+    return d.toLocaleDateString() + ' at ' + time;
+  }
+
+  // Release bodies are Markdown written for the GitHub page, and inside the app
+  // they are plain text with pre-wrap. Anything Markdown-only therefore shows
+  // up as literal punctuation (**bold**, [links](url), `code`), so the syntax
+  // is stripped and the words kept. Only blocks that are site furniture rather
+  // than release news are dropped entirely: authoring comments, images and the
+  // SmartScreen blockquote.
+  function cleanReleaseNotes(text) {
+    const clean = String(text || '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+      .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, '$1 ($2)')
+      .replace(/^>\s?.*$/gm, '')
+      .replace(/^#{1,6}\s*/gm, '')
+      .replace(/^\s*[-*+]\s+/gm, '• ')
+      .replace(/^\s*[-*_]{3,}\s*$/gm, '')
+      .replace(/^\s*```.*$/gm, '')
+      .replace(/\*\*([\s\S]{1,400}?)\*\*/g, '$1')
+      .replace(/__([\s\S]{1,400}?)__/g, '$1')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/(^|[\s(])\*([^*\n]{1,200}?)\*(?=$|[\s).,;:!?])/gm, '$1$2')
+      .replace(/(^|[\s(])_([^_\n]{1,200}?)_(?=$|[\s).,;:!?])/gm, '$1$2')
+      .replace(/\r/g, '')
+      .replace(/[ \t]+$/gm, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (clean.length <= 4000) return clean;
+    // The dialog is small and scrolls, but a body cut mid-word reads as broken.
+    // Stop at a paragraph break and say there is more.
+    const cut = clean.lastIndexOf('\n\n', 4000);
+    return (cut > 1200 ? clean.slice(0, cut) : clean.slice(0, 4000)).trimEnd() + ' …';
+  }
+
+  function renderUpdateBadge() {
+    const u = updateInfo;
+    if (!u) { UPDATE_BADGE.hidden = true; return; }
+    const phase = u.phase || 'idle';
+    const staged = u.staged;
+    let label = '';
+    if (phase === 'downloading') label = 'Update ' + Math.round(u.percent || 0) + '%';
+    else if (staged) label = 'Restart';
+    else if (u.available && !u.disabled) label = 'Update';
+    if (!label) { UPDATE_BADGE.hidden = true; return; }
+    UPDATE_BADGE.hidden = false;
+    UPDATE_BADGE.dataset.phase = phase;
+    UPDATE_BADGE.querySelector('.label').textContent = label;
+    UPDATE_BADGE.setAttribute('aria-label', label);
+    UPDATE_BADGE.title = phase === 'downloading'
+      ? 'Downloading Y2obi ' + (u.latest || '') + ' — ' + Math.round(u.percent || 0) + '%'
+      : staged ? 'Y2obi ' + staged.version + ' is ready to install'
+               : 'Y2obi ' + (u.latest || '') + ' is available';
+    if (phase === 'downloading') {
+      // The dialog may be closed; keep the badge honest without polling the
+      // full 12 KB release body every 500 ms.
+      clearTimeout(updateBadgeTimer);
+      updateBadgeTimer = setTimeout(loadUpdate, 1500);
+    }
+  }
+
+  function loadUpdate() {
+    // The dev harness sets _fake; without this guard its state would be
+    // overwritten by the next real poll (the retry runs every few seconds).
+    if (updateInfo && updateInfo._fake) return Promise.resolve(updateInfo);
+    return api('/api/update')
+      .then(r => r.json())
+      .then(u => {
+        updateInfo = u;
+        renderUpdateBadge();
+        refreshUpdateSection();
+        return u;
+      })
+      .catch(() => updateInfo);
+  }
+
+  // The check starts on the server before Flask serves the page, but a slow
+  // GitHub can outlast the first paint. Ask a few times instead of deciding
+  // "no update" from one early answer.
+  function pollUpdateUntilChecked(attempt) {
+    loadUpdate().then(u => {
+      if (!u || u.checked || u.disabled) return;
+      if (attempt >= 6) return;
+      const delay = [1000, 2000, 4000, 8000, 15000, 20000][attempt] || 20000;
+      setTimeout(() => pollUpdateUntilChecked(attempt + 1), delay);
+    });
+  }
+
+  function refreshUpdateSection() {
+    const el = $('setUpdateSection');
+    if (el) renderUpdateSection(el);
+  }
+
+  function renderUpdateSection(el) {
+    if (!el) return;
+    const u = updateInfo;
+    // Rebuilding this section on every 10-minute poll (or every retry while
+    // the first check is in flight) would steal focus from the toggle. Only
+    // repaint when something the section actually shows has changed.
+    const key = JSON.stringify([
+      u && u.latest, u && u.checked, u && u.available, u && u.newer,
+      u && u.skipped, u && u.disabled, u && u.checked_at, u && u.error,
+      u && u.staged && u.staged.version, u && u.phase,
+    ]);
+    if (el.dataset.updateKey === key) return;
+    el.dataset.updateKey = key;
+    const current = (u && u.current) || 'this build';
+    const checked = u ? fmtUpdateWhen(u.checked_at) : 'never';
+    const staged = u && u.staged;
+    const newer = u && u.newer;
+    const skipped = u && u.skipped;
+    const disabled = !!(u && u.disabled);
+    let title, meta, showChecked = true;
+    if (!u) {
+      title = 'Y2obi ' + current;
+      meta = 'Checking for updates...';
+      showChecked = false;
+    } else if (staged) {
+      title = 'Y2obi ' + staged.version + ' ready to install';
+      meta = 'Downloaded and verified. Restart when you are ready.';
+      showChecked = false;
+    } else if (skipped && u.latest === skipped) {
+      title = 'Y2obi ' + skipped + ' skipped';
+      meta = 'You will not be reminded about this version.';
+    } else if (newer) {
+      title = 'Y2obi ' + u.latest + ' is available';
+      meta = 'You are on ' + current + '.';
+    } else if (u.error) {
+      title = 'Could not check for updates';
+      meta = 'GitHub could not be reached.';
+    } else if (!u.checked) {
+      title = 'Y2obi ' + current;
+      meta = 'Not checked yet.';
+      showChecked = false;
+    } else {
+      title = 'Y2obi ' + current + ' is up to date';
+      meta = 'You are up to date.';
+    }
+    if (showChecked) meta += ' Last checked: ' + checked + '.';
+    if (disabled) meta += ' Automatic checks are off.';
+
+    el.innerHTML = `
+      <h4>Updates</h4>
+      <div class="model-item">
+        <div>
+          <div class="model-title" id="updTitle"></div>
+          <div class="model-meta" id="updMeta"></div>
+        </div>
+        <div class="model-actions" id="updActions"></div>
+      </div>
+      <label class="set-toggle" style="margin-top:10px">
+        <input type="checkbox" id="setUpdateCheck" ${disabled ? '' : 'checked'}>
+        <span>
+          <div class="model-title">Tell me when a new version is out</div>
+          <div class="model-meta" id="setUpdateMeta"></div>
+        </span>
+      </label>`;
+    el.querySelector('#updTitle').textContent = title;
+    el.querySelector('#updMeta').textContent = meta;
+    el.querySelector('#setUpdateMeta').textContent = disabled
+      ? 'Automatic checks are off. You can still check manually.'
+      : 'Checks GitHub once a day. The download only starts from this panel.';
+
+    const actions = el.querySelector('#updActions');
+    const check = document.createElement('button');
+    check.className = 'mini-btn';
+    check.id = 'updCheck';
+    check.textContent = 'Check now';
+    check.onclick = () => checkUpdateNow(check, el);
+    actions.appendChild(check);
+
+    if (staged) {
+      const install = document.createElement('button');
+      install.className = 'mini-btn primary';
+      install.id = 'updInstall';
+      install.textContent = 'Restart and install';
+      install.onclick = () => installUpdate(null, el);
+      actions.appendChild(install);
+    } else if (skipped && u && u.latest === skipped) {
+      // A skipped release must offer "Show again", not the Update button it
+      // was skipped to avoid. A newer release is a different case and falls
+      // through to the Update branch below.
+      const show = document.createElement('button');
+      show.className = 'mini-btn';
+      show.id = 'updShow';
+      show.textContent = 'Show again';
+      show.onclick = () => clearSkip(el);
+      actions.appendChild(show);
+    } else if (newer) {
+      const update = document.createElement('button');
+      update.className = 'mini-btn primary';
+      update.id = 'updUpdate';
+      update.textContent = 'Update...';
+      update.onclick = openUpdateDialog;
+      actions.appendChild(update);
+    }
+
+    const box = el.querySelector('#setUpdateCheck');
+    box.addEventListener('change', () => {
+      const enabled = box.checked;
+      saveConfig({update_check: enabled}).then(() => {
+        if (enabled) checkUpdateNow(check, el);
+        else loadUpdate();
+      });
+    });
+  }
+
+  function checkUpdateNow(btn, el) {
+    if (btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+    api('/api/update/check', {method: 'POST'})
+      .then(r => r.json())
+      .then(d => {
+        if (d.update) updateInfo = d.update;
+        renderUpdateBadge();
+        if (el) renderUpdateSection(el);
+        if (!d.ok) {
+          toast(d.error || 'Could not check for updates');
+          return;
+        }
+        if (updateInfo && (updateInfo.available || updateInfo.newer)) {
+          toast('Y2obi ' + updateInfo.latest + ' is available');
+        } else {
+          toast('You are up to date');
+        }
+      })
+      .catch(() => toast('Could not check for updates'))
+      .finally(() => {
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = 'Check now'; }
+      });
+  }
+
+  function clearSkip(el) {
+    api('/api/update/skip', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clear: true}),
+    })
+      .then(r => r.json())
+      .then(d => {
+        if (d.error) { toast(d.error); return; }
+        updateInfo = d.update;
+        renderUpdateBadge();
+        if (el) renderUpdateSection(el);
+        toast('Update reminders are back on');
+      })
+      .catch(() => toast('Could not change that setting'));
+  }
+
+  /* ---- modal helpers ---------------------------------------------------- */
+  function focusables(panel) {
+    return Array.from(panel.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), ' +
+      'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter(el => el.offsetParent !== null || el === document.activeElement);
+  }
+
+  function showModal(panel, back) {
+    if (modalDepth++ === 0 && APP_WRAP) APP_WRAP.inert = true;
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    const prev = document.activeElement;
+    const trap = e => {
+      if (e.key !== 'Tab') return;
+      const f = focusables(panel);
+      if (!f.length) return;
+      const first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault(); first.focus();
+      }
+    };
+    panel.addEventListener('keydown', trap);
+    panel._y2obiCleanup = () => {
+      panel.removeEventListener('keydown', trap);
+      if (modalDepth > 0) modalDepth--;
+      if (modalDepth === 0 && APP_WRAP) APP_WRAP.inert = false;
+      if (prev && prev.focus) { try { prev.focus(); } catch (e) {} }
+    };
+    const focusFirst = () => {
+      const first = panel.querySelector('[data-autofocus]') || focusables(panel)[0];
+      if (first) first.focus();
+    };
+    // Synchronously as well as on the next frame: an inactive or throttled
+    // WebView can delay rAF, and a modal that opens with focus on <body> is a
+    // keyboard trap with no way in.
+    focusFirst();
+    requestAnimationFrame(focusFirst);
+  }
+
+  function closeModal(panel, back, after) {
+    if (!panel || panel.classList.contains('closing')) return;
+    const done = () => {
+      if (panel._y2obiCleanup) panel._y2obiCleanup();
+      panel.remove();
+      if (back) back.remove();
+      if (after) after();
+    };
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      done();
+      return;
+    }
+    panel.classList.add('closing');
+    if (back) back.classList.add('closing');
+    setTimeout(done, 170);
+  }
+
+  /* ---- update dialog ---------------------------------------------------- */
+  function openUpdateDialog() {
+    if (document.getElementById('updatePanel')) return;
+    const back = document.createElement('div');
+    back.className = 'modal-backdrop';
+    back.id = 'updateBackdrop';
+    const panel = document.createElement('div');
+    panel.className = 'models-panel update-panel';
+    panel.id = 'updatePanel';
+    panel.setAttribute('aria-labelledby', 'updateTitle');
+    document.body.appendChild(back);
+    document.body.appendChild(panel);
+    showModal(panel, back);
+
+    const close = () => {
+      if (updateInfo && updateInfo.phase === 'installing') return;
+      clearTimeout(updatePollTimer);
+      closeModal(panel, back);
+    };
+    back.addEventListener('click', close);
+    panel.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+    panel.addEventListener('click', e => {
+      const act = e.target.closest('[data-update-action]');
+      if (!act || act.disabled) return;
+      const action = act.dataset.updateAction;
+      if (action === 'close' || action === 'later') close();
+      else if (action === 'download' || action === 'retry') startUpdateDownload(panel);
+      else if (action === 'cancel') {
+        api('/api/update/cancel', {method: 'POST'}).catch(() => {});
+      } else if (action === 'install') installUpdate(panel, null);
+      else if (action === 'skip') skipUpdate(updateInfo && updateInfo.latest);
+    });
+
+    renderUpdateDialog(panel);
+    // The badge may have been painted from a stale state; one refresh is cheap
+    // and makes the dialog agree with the server. The dev harness sets _fake
+    // so a screenshot of the dialog is not overwritten by the empty real state.
+    if (!updateInfo || !updateInfo._fake) {
+      loadUpdate().then(() => {
+        if (document.body.contains(panel)) renderUpdateDialog(panel);
+      });
+    }
+  }
+
+  function updateUpdateProgress(panel, u) {
+    const pct = Math.max(0, Math.min(100, u.percent || 0));
+    const fill = panel.querySelector('#updBarFill');
+    const text = panel.querySelector('#updProgressText');
+    if (fill) fill.style.width = pct + '%';
+    if (text) {
+      text.textContent = `${fmtSize(u.got || 0)} of ${fmtSize(u.total || 0)}`
+        + ` · ${Math.round(pct)}%` + (u.note ? ' · ' + u.note : '');
+    }
+  }
+
+  function renderUpdateDialog(panel) {
+    if (!panel) return;
+    const u = updateInfo || {};
+    const phase = u.phase || 'idle';
+    panel.dataset.phase = phase;
+    const staged = u.staged;
+    const installing = phase === 'installing';
+    const updateDownloading = phase === 'downloading';
+    const latest = u.latest || '';
+    const current = u.current || 'this build';
+    const size = u.asset && u.asset.size ? fmtSize(u.asset.size) : '';
+    const notes = cleanReleaseNotes(u.notes);
+    const pct = Math.max(0, Math.min(100, u.percent || 0));
+    const lead = !updateInfo
+      ? 'Checking for updates...'
+      : installing
+        ? 'Restarting Y2obi...'
+        : staged
+          ? 'Y2obi ' + staged.version + ' is downloaded and verified.'
+          : latest
+            ? 'Y2obi ' + latest + ' is available. You are on ' + current + '.'
+            : 'Y2obi is up to date.';
+    const err = u.error ? '<div class="update-error">' + escHtml(u.error) + '</div>' : '';
+    const progress = updateDownloading
+      ? `<div class="update-bar"><div id="updBarFill" style="width:${pct}%"></div></div>
+         <div class="update-meta" id="updProgressText">${fmtSize(u.got || 0)} of ${fmtSize(u.total || 0)}
+           · ${Math.round(pct)}%${u.note ? ' · ' + escHtml(u.note) : ''}</div>`
+      : '';
+    let actions = '';
+    if (installing) {
+      actions = '<span class="model-meta">The window will close and reopen on the new version.</span>';
+    } else if (updateDownloading) {
+      actions = '<button class="mini-btn danger" data-update-action="cancel" data-autofocus>Cancel download</button>';
+    } else if (staged) {
+      const blocked = downloading ? ' disabled title="Finish or cancel the current job first"' : '';
+      actions = `<button class="mini-btn primary" data-update-action="install" data-autofocus${blocked}>Restart and install</button>
+                 <button class="mini-btn" data-update-action="later">Later</button>
+                 <button class="mini-btn" data-update-action="skip">Skip this version</button>`;
+    } else if (latest) {
+      actions = u.asset
+        ? `<button class="mini-btn primary" data-update-action="download" data-autofocus>Download update${size ? ' (' + size + ')' : ''}</button>
+           <button class="mini-btn" data-update-action="later">Later</button>
+           <button class="mini-btn" data-update-action="skip">Skip this version</button>`
+        : `<a class="mini-btn primary" href="${escAttr(u.url || '#')}" target="_blank"
+              rel="noopener noreferrer" data-autofocus>Open release page</a>
+           <button class="mini-btn" data-update-action="later">Later</button>`;
+    } else {
+      actions = '<button class="mini-btn" data-update-action="close" data-autofocus>Close</button>';
+    }
+    panel.innerHTML = `
+      <div class="models-head">
+        <h3 id="updateTitle">${installing ? 'Updating Y2obi' : 'Y2obi update'}</h3>
+        <button class="mini-btn" data-update-action="close" ${installing ? 'disabled' : ''}>Close</button>
+      </div>
+      <div class="ob-lead">${escHtml(lead)}</div>
+      ${!updateDownloading && !installing && size
+        ? '<div class="update-meta">Download size: ' + escHtml(size) + '.</div>' : ''}
+      ${notes ? '<div class="update-notes">' + escHtml(notes) + '</div>' : ''}
+      ${progress}${err}
+      <div class="update-actions">${actions}</div>
+      ${!installing
+        ? '<div class="ob-note">Windows may ask for confirmation the first time '
+          + 'the new version starts. That is expected for an unsigned app.</div>' : ''}`;
+    // Replacing innerHTML drops focus to <body> when the button that was
+    // focused disappears (Download -> Cancel, Download -> Restart). Put it
+    // back on the new primary unless the user is focused elsewhere.
+    if (document.activeElement === document.body) {
+      const first = panel.querySelector('[data-autofocus]') || focusables(panel)[0];
+      if (first) first.focus();
+    }
+  }
+
+  function startUpdateDownload(panel) {
+    const start = panel && panel.querySelector('[data-update-action="download"], [data-update-action="retry"]');
+    if (start) { start.disabled = true; start.textContent = 'Starting...'; }
+    api('/api/update/download', {method: 'POST'})
+      .then(r => r.json())
+      .then(d => {
+        if (d.error) { toast(d.error); if (panel) renderUpdateDialog(panel); return; }
+        if (d.update) updateInfo = d.update;
+        renderUpdateBadge();
+        renderUpdateDialog(panel);
+        pollUpdateStatus(panel);
+      })
+      .catch(() => { toast('Could not start the update download'); if (panel) renderUpdateDialog(panel); });
+  }
+
+  function pollUpdateStatus(panel) {
+    clearTimeout(updatePollTimer);
+    api('/api/update/status')
+      .then(r => r.json())
+      .then(s => {
+        updateInfo = Object.assign({}, updateInfo, s);
+        renderUpdateBadge();
+        if (s.phase !== 'downloading') refreshUpdateSection();
+        if (document.body.contains(panel)) {
+          // Rebuilding the whole dialog twice a second would drop focus from
+          // the Cancel button and restart the layout. Once it is showing the
+          // progress state, only the bar and its caption move.
+          if (s.phase === 'downloading' && panel.dataset.phase === 'downloading'
+              && panel.querySelector('#updBarFill')) {
+            updateUpdateProgress(panel, updateInfo);
+          } else {
+            renderUpdateDialog(panel);
+          }
+        }
+        if (s.phase === 'downloading') {
+          updatePollTimer = setTimeout(() => pollUpdateStatus(panel), 600);
+        } else if (s.phase === 'ready') {
+          loadUpdate();
+        }
+      })
+      .catch(() => {
+        updatePollTimer = setTimeout(() => pollUpdateStatus(panel), 1200);
+      });
+  }
+
+  function installUpdate(panel, el) {
+    if (downloading) {
+      if (!confirm('A download is still running. Restarting now will cancel it. Continue?')) return;
+    }
+    if (panel) {
+      const buttons = panel.querySelectorAll('[data-update-action]');
+      buttons.forEach(b => b.disabled = true);
+    }
+    api('/api/update/install', {method: 'POST'})
+      .then(r => r.json())
+      .then(d => {
+        if (d.error) {
+          toast(d.error);
+          if (panel) renderUpdateDialog(panel);
+          return;
+        }
+        if (panel) {
+          updateInfo = Object.assign({}, updateInfo, {phase: 'installing'});
+          renderUpdateDialog(panel);
+        }
+        toast('Restarting Y2obi...');
+        // Close the window from the native side so the onefile bootloader can
+        // clean its %TEMP% payload; the server has a slow fallback.
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.quit) {
+          setTimeout(() => {
+            try { window.pywebview.api.quit(); } catch (e) {}
+          }, 300);
+        }
+      })
+      .catch(() => toast('Could not start the installer'));
+  }
+
+  function skipUpdate(version) {
+    if (!version) return;
+    api('/api/update/skip', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({version}),
+    })
+      .then(r => r.json())
+      .then(d => {
+        if (d.error) { toast(d.error); return; }
+        updateInfo = d.update;
+        renderUpdateBadge();
+        refreshUpdateSection();
+        const panel = document.getElementById('updatePanel');
+        if (panel) closeModal(panel, document.getElementById('updateBackdrop'));
+        toast('Skipped Y2obi ' + version);
+      })
+      .catch(() => toast('Could not skip this version'));
+  }
+
+  UPDATE_BADGE.addEventListener('click', () => {
+    if (!updateInfo) { openSettings('updates'); return; }
+    if (updateInfo.available || updateInfo.staged ||
+        updateInfo.phase === 'downloading' || updateInfo.newer) {
+      openUpdateDialog();
+    } else {
+      openSettings('updates');
+    }
+  });
+
+  // tools/devserver.py drives the real dialog for screenshots without a real
+  // release, the same way _y2obiBar drives the finished progress state.
+  window._y2obiUpdate = {
+    set(state) { updateInfo = state; renderUpdateBadge(); refreshUpdateSection(); },
+    open: openUpdateDialog,
+  };
+
+
+  /* ---- queue -------------------------------------------------------------
+     A window queue, not a server queue: it starts jobs through the same
+     /api/download route as the big button, waits for the one-job lock to be
+     free, and moves to the next item when the current one finishes. That keeps
+     one whisper/ffmpeg process on the machine, which is why the server refuses
+     a second job in the first place. */
+  let queue = [];
+  let queueId = 0;
+  let queueRunning = false;
+  let queueTimer = null;
+  let activeQueueId = null;
+  let queuePanel = null;
+  let queueBack = null;
+
+  function extractUrls(text) {
+    const found = String(text || '').match(/https?:\/\/[^\s"'<>]+/gi) || [];
+    const seen = new Set();
+    const out = [];
+    found.forEach(raw => {
+      const url = raw.replace(/[.,;:)\]}'"]+$/, '');
+      if (url && !seen.has(url)) { seen.add(url); out.push(url); }
+    });
+    return out;
+  }
+
+  function currentQueueBody() {
+    const isTxt = selectedFormat === 'txt';
+    const body = {
+      format: selectedFormat,
+      quality: (isTxt || selectedFormat === 'mp3') ? 'Best' : selectedQuality,
+      model: selectedModel,
+      lang: selectedLang,
+      mp3_tags: MP3_TAGS.checked,
+      also_transcribe: !isTxt && ALSO_TXT.checked,
+    };
+    const st = clipState();
+    if (!isTxt && CLIP_ON.checked && st.ok && (st.start || st.end)) {
+      body.clip_start = st.start;
+      body.clip_end = st.end;
+    }
+    return body;
+  }
+
+  function queueAddItem(url, body, title) {
+    const item = {
+      id: ++queueId,
+      url,
+      label: title || url,
+      body: Object.assign({}, body),
+      state: 'waiting',
+      error: null,
+      filename: '',
+      data: null,
+    };
+    queue.push(item);
+    renderQueue();
+    return item;
+  }
+
+  function queueAddLinks(text, start) {
+    const urls = extractUrls(text);
+    if (!urls.length) {
+      toast('No links found. Paste one full https:// link per line.');
+      return 0;
+    }
+    const body = currentQueueBody();
+    let added = 0;
+    let playlists = 0;
+    urls.forEach(url => {
+      // A playlist-only link belongs in the main box, where the playlist view
+      // can show its entries. A watch link with &list= is still one video.
+      if (/[?&]list=/.test(url) && !/[?&]v=/.test(url)) { playlists++; return; }
+      if (queue.some(i => i.url === url && ['waiting', 'starting', 'running'].includes(i.state))) return;
+      queueAddItem(url, body);
+      added++;
+    });
+    if (playlists) toast('Playlist links use the main box, not the queue');
+    if (start && added) {
+      queueRunning = true;
+      queueProcess();
+    }
+    return added;
+  }
+
+  function renderQueue() {
+    const pending = queue.filter(i => ['waiting', 'starting', 'running'].includes(i.state)).length;
+    QUEUE_COUNT.hidden = pending === 0;
+    QUEUE_COUNT.textContent = String(pending);
+    QUEUE_BTN.title = pending ? `${pending} queued` : 'Download queue';
+    QUEUE_BTN.setAttribute('aria-label',
+      pending ? `Download queue, ${pending} pending` : 'Download queue');
+    if (queuePanel) renderQueueModal();
+  }
+
+  function queueStateLabel(item) {
+    return {
+      waiting: 'Queued', starting: 'Starting', running: 'Running',
+      done: 'Done', error: 'Failed', blocked: 'Sign-in', cancelled: 'Cancelled',
+    }[item.state] || item.state;
+  }
+
+  function syncQueueAddButtons() {
+    if (!queuePanel) return;
+    const text = queuePanel.querySelector('#queueText');
+    const urls = extractUrls(text ? text.value : '');
+    const usable = urls.some(u => !(/[?&]list=/.test(u) && !/[?&]v=/.test(u)));
+    queuePanel.querySelectorAll('[data-qa="add"], [data-qa="addstart"]')
+      .forEach(b => { b.disabled = !usable; });
+  }
+
+  function renderQueueModal() {
+    if (!queuePanel) return;
+    const summary = queuePanel.querySelector('#queueSummary');
+    const list = queuePanel.querySelector('#queueList');
+    const actions = queuePanel.querySelector('#queueActions');
+    if (!summary || !list || !actions) return;
+    const b = currentQueueBody();
+    const extras = [b.quality !== 'Best' ? b.quality : '', b.also_transcribe ? 'transcript' : '']
+      .filter(Boolean).join(' · ');
+    summary.textContent = `New links use ${b.format.toUpperCase()}`
+      + (extras ? ` · ${extras}` : '')
+      + `. ${queue.length ? queue.length + ' in the queue.' : ''}`;
+
+    if (!queue.length) {
+      list.innerHTML = '<div class="history-empty">Nothing queued yet.</div>';
+    } else {
+      list.innerHTML = queue.map((item, i) => {
+        const fmt = item.body.format.toUpperCase()
+          + (item.body.quality && item.body.quality !== 'Best' ? ' · ' + item.body.quality : '')
+          + (item.body.also_transcribe ? ' · +TXT' : '');
+        const label = item.filename || item.label;
+        const meta = item.error || fmt;
+        const actionsHtml = [];
+        if (item.state === 'running' || item.state === 'starting') {
+          actionsHtml.push('<button class="mini-btn danger" data-qa="cancel" data-qid="' + item.id + '">Cancel</button>');
+        } else if (item.state === 'error' || item.state === 'blocked' || item.state === 'cancelled') {
+          actionsHtml.push('<button class="mini-btn" data-qa="retry" data-qid="' + item.id + '">Retry</button>');
+          actionsHtml.push('<button class="mini-btn danger" data-qa="remove" data-qid="' + item.id + '">Remove</button>');
+        } else if (item.state === 'waiting') {
+          actionsHtml.push('<button class="mini-btn" data-qa="remove" data-qid="' + item.id + '">Remove</button>');
+        } else {
+          actionsHtml.push('<button class="mini-btn" data-qa="remove" data-qid="' + item.id + '">Remove</button>');
+        }
+        return `<div class="queue-row${item.state === 'running' || item.state === 'starting' ? ' running' : ''}">
+          <span class="queue-idx">${i + 1}</span>
+          <div class="queue-main"><div class="queue-url"></div><div class="queue-meta"></div></div>
+          <span class="queue-state ${item.state}">${queueStateLabel(item)}</span>
+          <span class="queue-actions">${actionsHtml.join('')}</span>
+        </div>`;
+      }).join('');
+      // Text goes through textContent, not the template, so a URL with & or <
+      // cannot become markup.
+      const rows = list.querySelectorAll('.queue-row');
+      queue.forEach((item, i) => {
+        const row = rows[i];
+        if (!row) return;
+        const urlEl = row.querySelector('.queue-url');
+        const metaEl = row.querySelector('.queue-meta');
+        const urlText = item.filename || item.label;
+        const metaText = item.error
+          || (item.body.format.toUpperCase()
+              + (item.body.quality && item.body.quality !== 'Best' ? ' · ' + item.body.quality : '')
+              + (item.body.also_transcribe ? ' · transcript' : ''));
+        urlEl.textContent = urlText;
+        urlEl.title = urlText;
+        metaEl.textContent = metaText;
+        metaEl.title = metaText;
+      });
+    }
+
+    const running = queue.some(i => i.state === 'running' || i.state === 'starting');
+    const canStart = queueRunning || queue.some(i => i.state === 'waiting');
+    const canClear = queue.some(i => ['done', 'cancelled'].includes(i.state));
+    actions.innerHTML = `
+      <button class="mini-btn" data-qa="add">Add to queue</button>
+      <button class="mini-btn primary" data-qa="addstart">Add and start</button>
+      <button class="mini-btn" data-qa="toggle" ${canStart ? '' : 'disabled'}>${queueRunning ? 'Pause' : 'Start'}</button>
+      <button class="mini-btn danger" data-qa="clear" ${canClear ? '' : 'disabled'}>Clear finished</button>
+      ${running ? '<span class="model-meta">The current item keeps running when paused.</span>' : ''}`;
+    syncQueueAddButtons();
+  }
+
+  function openQueueModal(prefill) {
+    if (queuePanel) {
+      if (prefill) {
+        const text = queuePanel.querySelector('#queueText');
+        if (text) { text.value = prefill; text.focus(); }
+        syncQueueAddButtons();
+      }
+      return;
+    }
+    queueBack = document.createElement('div');
+    queueBack.className = 'modal-backdrop';
+    queuePanel = document.createElement('div');
+    queuePanel.className = 'models-panel queue-modal';
+    queuePanel.id = 'queueModal';
+    queuePanel.setAttribute('aria-labelledby', 'queueTitle');
+    queuePanel.innerHTML = `
+      <div class="models-head">
+        <h3 id="queueTitle">Download queue</h3>
+        <button class="mini-btn" data-qa="close" data-autofocus>Close</button>
+      </div>
+      <div class="ob-lead">Paste one video link per line. Playlists use the main box;
+        each item here is one video.</div>
+      <textarea class="queue-text" id="queueText" spellcheck="false"
+        aria-label="Video links, one per line"
+        placeholder="https://youtu.be/...&#10;https://youtu.be/..."></textarea>
+      <div class="queue-summary" id="queueSummary"></div>
+      <div class="queue-summary" id="queueLive"></div>
+      <div class="queue-list" id="queueList"></div>
+      <div class="update-actions" id="queueActions"></div>
+      <div class="ob-note">One job at a time, in this window. Completed items go to History.</div>`;
+    document.body.appendChild(queueBack);
+    document.body.appendChild(queuePanel);
+    showModal(queuePanel, queueBack);
+    queuePanel.addEventListener('click', e => {
+      const btn = e.target.closest('[data-qa]');
+      if (!btn) return;
+      const action = btn.dataset.qa;
+      const id = Number(btn.dataset.qid || 0);
+      const item = queue.find(i => i.id === id);
+      if (action === 'close') {
+        closeQueueModal();
+      } else if (action === 'add') {
+        const box = queuePanel.querySelector('#queueText');
+        if (queueAddLinks(box.value, false)) box.value = '';
+        syncQueueAddButtons();
+      } else if (action === 'addstart') {
+        const box = queuePanel.querySelector('#queueText');
+        if (queueAddLinks(box.value, true)) box.value = '';
+        syncQueueAddButtons();
+      } else if (action === 'toggle') {
+        queueRunning = !queueRunning;
+        if (queueRunning) queueProcess();
+        renderQueue();
+      } else if (action === 'clear') {
+        queue = queue.filter(i => !['done', 'cancelled'].includes(i.state));
+        renderQueue();
+      } else if (action === 'remove' && item && item.state !== 'running' && item.state !== 'starting') {
+        queue = queue.filter(i => i.id !== id);
+        renderQueue();
+      } else if (action === 'retry' && item) {
+        queueRetry(item);
+      } else if (action === 'cancel' && item && activeQueueId === item.id) {
+        onCancel();
+      }
+    });
+    queuePanel.addEventListener('keydown', e => { if (e.key === 'Escape') closeQueueModal(); });
+    queueBack.addEventListener('click', () => closeQueueModal());
+    const queueText = queuePanel.querySelector('#queueText');
+    queueText.addEventListener('input', syncQueueAddButtons);
+    if (prefill) queueText.value = prefill;
+    renderQueueModal();
+  }
+
+  function closeQueueModal() {
+    const p = queuePanel, b = queueBack;
+    queuePanel = null;
+    queueBack = null;
+    if (p) closeModal(p, b);
+  }
+
+  function queueRetry(item) {
+    item.state = 'waiting';
+    item.error = null;
+    queueRunning = true;
+    hideError();
+    renderQueue();
+    queueProcess();
+  }
+
+  function queueWake() {
+    if (!queueRunning || downloading) return;
+    clearTimeout(queueTimer);
+    queueTimer = setTimeout(() => {
+      if (queueRunning && !downloading) queueProcess();
+    }, 250);
+  }
+
+  function queueFinish(item, data) {
+    activeQueueId = null;
+    if (!item || !queue.includes(item)) { queueWake(); return; }
+    if (data && data.cancelled) {
+      item.state = 'cancelled';
+      queueRunning = false;
+    } else if (data && data.busy_task_id) {
+      // The window was busy with a manual download or a playlist. Put the item
+      // back at the front of the queue instead of failing the whole list: a
+      // 409 is "not yet", not "this link is broken".
+      item.state = 'waiting';
+      renderQueue();
+      queueTimer = setTimeout(() => { if (queueRunning) queueProcess(); }, 1200);
+      return;
+    } else if (data && data.needs_cookies) {
+      item.state = 'blocked';
+      item.error = data.error || 'Sign in to YouTube to continue';
+      queueRunning = false;
+    } else if (data && data.error) {
+      item.state = 'error';
+      item.error = data.error;
+    } else {
+      item.state = 'done';
+      item.filename = (data && data.filename) || '';
+      item.data = data || null;
+      if (data && data.transcript_error) item.error = data.transcript_error;
+    }
+    renderQueue();
+    if (item.state === 'cancelled' || item.state === 'blocked') return;
+    if (item.state === 'error') {
+      // A failed item does not hold the whole queue hostage; the user can
+      // retry it from the row or from History.
+      queueTimer = setTimeout(() => { if (queueRunning) queueProcess(); }, 400);
+      return;
+    }
+    queueWake();
+  }
+
+  function queueProcess() {
+    if (!queueRunning || downloading) return;
+    const item = queue.find(i => i.state === 'waiting');
+    if (!item) {
+      if (!queue.some(i => ['starting', 'running'].includes(i.state))) {
+        queueRunning = false;
+        renderQueue();
+      }
+      return;
+    }
+    item.state = 'starting';
+    activeQueueId = item.id;
+    renderQueue();
+    const body = Object.assign({url: item.url, title: item.label}, item.body);
+    const started = runJob(body, {
+      title: item.label,
+      onStart: () => {
+        // The POST accepted the job, so it is running now. Leaving the row on
+        // "Starting" for the whole download read as stuck next to a live bar.
+        if (item.state === 'starting') {
+          item.state = 'running';
+          renderQueue();
+        }
+      },
+      onDone: data => queueFinish(item, data),
+      onFail: data => queueFinish(item, data),
+      retry: () => queueRetry(item),
+    });
+    if (!started) {
+      item.state = 'waiting';
+      activeQueueId = null;
+      renderQueue();
+      queueWake();
+    }
+  }
+
+  QUEUE_BTN.addEventListener('click', () => openQueueModal(''));
+
+  /* ---- history ----------------------------------------------------------- */
+  let historyPanel = null;
+  let historyBack = null;
+  let historyItems = [];
+
+  function historyTitle(entry) {
+    // A URL or an absolute path is not a title: show the file name instead of
+    // the whole path, which used to overflow the row and read like an error.
+    const title = entry.title || '';
+    const looksLikePath = /^[A-Za-z]:[\\/]/.test(title) || title.startsWith('/');
+    if (title && !/^https?:\/\//i.test(title) && !looksLikePath) return title;
+    const base = entry.filename
+      || (entry.path ? String(entry.path).split(/[\\/]/).filter(Boolean).pop() : '');
+    return base || title || 'Untitled';
+  }
+
+  function openHistory() {
+    if (historyPanel) return;
+    historyBack = document.createElement('div');
+    historyBack.className = 'modal-backdrop';
+    historyPanel = document.createElement('div');
+    historyPanel.className = 'models-panel history-modal';
+    historyPanel.id = 'historyModal';
+    historyPanel.setAttribute('aria-labelledby', 'historyTitle');
+    historyPanel.innerHTML = `
+      <div class="models-head">
+        <h3 id="historyTitle">History</h3>
+        <div class="model-actions">
+          <button class="mini-btn" data-haction="folder">Open folder</button>
+          <button class="mini-btn" data-haction="clear" disabled>Clear all</button>
+          <button class="mini-btn" data-haction="close" data-autofocus>Close</button>
+        </div>
+      </div>
+      <div class="models-sub">Files Y2obi produced. Kept on this machine; clear them
+        whenever you like.</div>
+      <div class="history-list" id="historyList"><div class="history-empty">Loading...</div></div>`;
+    document.body.appendChild(historyBack);
+    document.body.appendChild(historyPanel);
+    showModal(historyPanel, historyBack);
+    historyPanel.addEventListener('click', e => {
+      const btn = e.target.closest('[data-haction]');
+      if (!btn) return;
+      const action = btn.dataset.haction;
+      const entry = historyItems.find(i => i.id === btn.dataset.hid);
+      if (action === 'close') closeHistory();
+      else if (action === 'folder') api('/api/open_folder', {method: 'POST'});
+      else if (action === 'clear') clearHistory();
+      else if (action === 'delete' && entry) deleteHistory(entry);
+      else if (action === 'open' && entry) historyOpen(entry, '', false);
+      else if (action === 'transcript' && entry) historyOpen(entry, 'transcript', false);
+      else if (action === 'reveal' && entry) historyOpen(entry, '', true);
+      else if (action === 'retry' && entry) historyRetry(entry);
+    });
+    historyPanel.addEventListener('keydown', e => { if (e.key === 'Escape') closeHistory(); });
+    historyBack.addEventListener('click', closeHistory);
+    loadHistory();
+  }
+
+  function closeHistory() {
+    const p = historyPanel, b = historyBack;
+    historyPanel = null;
+    historyBack = null;
+    if (p) closeModal(p, b);
+  }
+
+  function loadHistory() {
+    api('/api/history').then(r => r.json()).then(d => {
+      historyItems = d.items || [];
+      renderHistory();
+    }).catch(() => {
+      const list = historyPanel && historyPanel.querySelector('#historyList');
+      if (list) list.innerHTML = '<div class="history-empty">Could not read the history.</div>';
+    });
+  }
+
+  function renderHistory() {
+    if (!historyPanel) return;
+    const list = historyPanel.querySelector('#historyList');
+    if (!list) return;
+    const clearBtn = historyPanel.querySelector('[data-haction="clear"]');
+    if (clearBtn) clearBtn.disabled = historyItems.length === 0;
+    if (!historyItems.length) {
+      list.innerHTML = '<div class="history-empty">Nothing yet. Finished downloads and transcripts appear here.</div>';
+      return;
+    }
+    list.innerHTML = historyItems.map(entry => {
+      const meta = [entry.format ? entry.format.toUpperCase() : '',
+                    entry.quality && entry.quality !== 'Best' ? entry.quality : '',
+                    entry.kind || '', fmtUpdateWhen(entry.at)]
+        .filter(Boolean).join(' · ');
+      const actions = [];
+      if (entry.path) actions.push(`<button class="mini-btn" data-haction="open" data-hid="${escAttr(entry.id)}">Open</button>`);
+      if (entry.transcript_path) actions.push(`<button class="mini-btn" data-haction="transcript" data-hid="${escAttr(entry.id)}">Transcript</button>`);
+      if (entry.path) actions.push(`<button class="mini-btn" data-haction="reveal" data-hid="${escAttr(entry.id)}">Show</button>`);
+      if (entry.url) actions.push(`<button class="mini-btn" data-haction="retry" data-hid="${escAttr(entry.id)}">Re-download</button>`);
+      actions.push(`<button class="mini-btn danger" data-haction="delete" data-hid="${escAttr(entry.id)}">Remove</button>`);
+      return `<div class="history-row">
+        <div><div class="history-title"></div>
+          <div class="history-meta${entry.error ? ' bad' : ''}"></div></div>
+        <div class="history-actions">${actions.join('')}</div>
+      </div>`;
+    }).join('');
+    const rows = list.querySelectorAll('.history-row');
+    historyItems.forEach((entry, i) => {
+      const row = rows[i];
+      if (!row) return;
+      const titleEl = row.querySelector('.history-title');
+      const metaEl = row.querySelector('.history-meta');
+      const titleText = historyTitle(entry);
+      const metaText = (entry.error ? entry.error + ' · ' : '')
+        + [entry.format ? entry.format.toUpperCase() : '',
+           entry.quality && entry.quality !== 'Best' ? entry.quality : '',
+           entry.status || '', fmtUpdateWhen(entry.at)].filter(Boolean).join(' · ');
+      titleEl.textContent = titleText;
+      titleEl.title = titleText;
+      metaEl.textContent = metaText;
+      metaEl.title = metaText;
+    });
+  }
+
+  function historyOpen(entry, which, reveal) {
+    const q = [];
+    if (which) q.push('which=' + encodeURIComponent(which));
+    if (reveal) q.push('reveal=1');
+    const suffix = q.length ? '?' + q.join('&') : '';
+    api('/api/history/' + encodeURIComponent(entry.id) + '/open' + suffix,
+        {method: 'POST'})
+      .then(r => r.json())
+      .then(d => { if (!d.ok) toast(d.reason || 'Could not open that file'); })
+      .catch(() => toast('Could not open that file'));
+  }
+
+  function deleteHistory(entry) {
+    api('/api/history/' + encodeURIComponent(entry.id), {method: 'DELETE'})
+      .then(() => loadHistory())
+      .catch(() => toast('Could not remove that entry'));
+  }
+
+  function clearHistory() {
+    if (!confirm('Clear the whole history? The files stay on disk.')) return;
+    api('/api/history', {method: 'DELETE'})
+      .then(() => { historyItems = []; renderHistory(); })
+      .catch(() => toast('Could not clear the history'));
+  }
+
+  function historyRetry(entry) {
+    if (!entry.url) { toast('That entry has no link to download again'); return; }
+    queueAddItem(entry.url, {
+      format: entry.format || selectedFormat,
+      quality: entry.quality || 'Best',
+      also_transcribe: !!entry.transcript_path,
+      model: selectedModel,
+      lang: selectedLang,
+      mp3_tags: MP3_TAGS.checked,
+    }, entry.title || entry.url);
+    closeHistory();
+    queueRunning = true;
+    queueProcess();
+    toast('Added to the queue');
+  }
+
+  HISTORY_LINK.addEventListener('click', openHistory);
+
+  /* ---- placement preferences --------------------------------------------- */
+  function loadPreferences() {
+    api('/api/config').then(r => r.json()).then(c => {
+      if (typeof c.also_transcribe === 'boolean') ALSO_TXT.checked = c.also_transcribe;
+      if (typeof c.mp3_tags === 'boolean') MP3_TAGS.checked = c.mp3_tags;
+      syncOptionRows();
+    }).catch(() => {});
+  }
+
+  function renderDownloadSettings(panel, cfg) {
+    const host = panel.querySelector('#setConnections');
+    if (!host) return;
+    host.innerHTML = '';
+    [[1, '1'], [4, '4'], [8, '8']].forEach(([value, label]) => {
+      host.appendChild(makeChip(label, (cfg.connections || 4) === value, () => {
+        saveConfig({connections: value});
+      }));
+    });
+    const box = panel.querySelector('#setMp3Tags');
+    if (box) {
+      box.checked = cfg.mp3_tags !== false;
+      MP3_TAGS.checked = box.checked;
+      box.onchange = () => {
+        saveConfig({mp3_tags: box.checked});
+        MP3_TAGS.checked = box.checked;
+      };
+    }
+  }
+
 
   /* ---- appearance -------------------------------------------------------
      Vitra owns [data-theme] (light or dark) and persists it itself; the accent
@@ -967,7 +3124,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const FILE_ROW     = $('fileRow');
   const FILE_NAME    = $('fileName');
   const PICK_FILE_BTN= $('pickFileBtn');
-  const KBD_HINT     = $('kbdHint');
+
 
   let sourceMode = 'url';       // 'url' | 'file'
   let localFile = null;         // probe result from /api/analyze_file
@@ -986,23 +3143,47 @@ document.addEventListener('DOMContentLoaded', () => {
   // function hoisted above it is a temporal-dead-zone error waiting for the
   // first event that fires early.
   // The check itself runs on a daemon thread in the server; this only reads the
-  // answer it already has, so the first paint never waits on GitHub.
-  (function showUpdateIfAny() {
-    api('/api/update').then(r => r.json()).then(u => {
-      if (!u.available || !u.latest) return;
-      const link = document.getElementById('updateLink');
-      link.textContent = 'Version ' + u.latest + ' available';
-      link.href = u.url;
-      link.title = 'Open the release page';
-      document.getElementById('updateGroup').hidden = false;
-    }).catch(() => {});
-  })();
+  // answer it already has, so the first paint never waits on GitHub. The server
+  // restored the persisted answer first, so a restart inside the 24-hour window
+  // still shows the version found yesterday.
+  loadUpdate();
+  pollUpdateUntilChecked(0);
+  setInterval(loadUpdate, 10 * 60 * 1000);
 
   const FX_LAYER = document.getElementById('fxLayer');
+  const STATE_LAYER = document.getElementById('stateLayer');
+  // The ambient scene is allowed to keep moving during a job. The particle
+  // field and the glass blur are the things that give up under load; if the
+  // scene itself starts missing frames, scene-lite drops the two biggest
+  // continuous layers instead of letting the whole window stutter.
+  let sceneRafId = 0, sceneLast = 0, sceneSlow = 0;
+  function monitorScene(ts) {
+    sceneRafId = 0;
+    if (!downloading || document.hidden || REDUCED_MOTION) {
+      sceneLast = 0; sceneSlow = 0; return;
+    }
+    if (sceneLast) {
+      if (ts - sceneLast > 34) sceneSlow++;
+      else sceneSlow = Math.max(0, sceneSlow - 1);
+      if (sceneSlow >= 14) document.body.classList.add('scene-lite');
+    }
+    sceneLast = ts;
+    sceneRafId = requestAnimationFrame(monitorScene);
+  }
   function refreshFx() {
-    FX_LAYER.classList.toggle('paused', document.hidden || downloading);
+    const paused = document.hidden;
+    FX_LAYER.classList.toggle('paused', paused || downloading);
+    document.body.classList.toggle('fx-paused', paused || downloading);
+    if (STATE_LAYER) STATE_LAYER.classList.toggle('paused', paused);
+    if (downloading && !paused && !REDUCED_MOTION) {
+      if (!sceneRafId) sceneRafId = requestAnimationFrame(monitorScene);
+    } else {
+      if (sceneRafId) { cancelAnimationFrame(sceneRafId); sceneRafId = 0; }
+      sceneLast = 0; sceneSlow = 0;
+    }
   }
   document.addEventListener('visibilitychange', refreshFx);
+  refreshFx();
 
   let taskId = null, pollTimer = null, lastError = null, selectedQuality = 'Best';
   let selectedFormat = 'mp4';
@@ -1045,6 +3226,11 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   function resetSelection() {
+    // An analyze that is still in flight must not paint into the tab the user
+    // just switched to. Bumping the sequence invalidates its answer; resetting
+    // the button stops it from being stuck on "Analyzing..." forever.
+    analyzeSeq++;
+    setAnalyzing(false);
     videoInfo = null; currentUrl = null; localFile = null;
     clearPlaylist();
     INFO_CARD.classList.remove('visible');
@@ -1059,7 +3245,7 @@ document.addEventListener('DOMContentLoaded', () => {
     FILE_NAME.textContent = 'No file chosen';
     FILE_NAME.classList.add('empty');
     if (sourceMode === 'url') buildQualityChips([]);
-    KBD_HINT.style.display = sourceMode === 'url' ? '' : 'none';
+
     syncOptionRows();
   }
 
@@ -1147,24 +3333,42 @@ document.addEventListener('DOMContentLoaded', () => {
     const isAudio = selectedFormat === 'mp3';
     const isFile = sourceMode === 'file';
     const isList = !isFile && !!playlist;
+    const isUrl = !isFile && !isList;
+    const isMedia = selectedFormat === 'mp4' || selectedFormat === 'mp3'
+                    || selectedFormat === 'webm';
+    const showAlso = isUrl && isMedia;
+    const showTranscript = isTxt || (showAlso && ALSO_TXT.checked);
     // For a local file the quality row picks a downscale, and only for mp4.
     const showQuality = isFile
       ? (selectedFormat === 'mp4' && !!(localFile && localFile.has_video))
       : !(isTxt || isAudio);
     QUALITY_ROW.classList.toggle('hidden', !showQuality);
     QUALITY_ROW.querySelector('.opt-label').textContent = isFile ? 'Resolution' : 'Quality';
-    MODEL_ROW.classList.toggle('hidden', !isTxt);
-    LANG_ROW.classList.toggle('hidden', !isTxt);
-    OUT_ROW.classList.toggle('hidden', !isTxt);
-    TS_ROW.classList.toggle('hidden', !isTxt);
+    ALSO_ROW.classList.toggle('hidden', !showAlso);
+    MP3_ROW.classList.toggle('hidden', !(isUrl && selectedFormat === 'mp3'));
+    MODEL_ROW.classList.toggle('hidden', !showTranscript);
+    LANG_ROW.classList.toggle('hidden', !showTranscript);
+    OUT_ROW.classList.toggle('hidden', !showTranscript);
+    TS_ROW.classList.toggle('hidden', !showTranscript);
     // Local files go through Converter, which cannot take a range, so the row
     // is not offered rather than being offered and refused. A playlist has no
     // one range that would mean the same thing in every video.
     CLIP_ROW.classList.toggle('hidden', isFile || isList);
     if (isList) syncPlaylistCount();
-    else DOWNLOAD_BTN.textContent = isTxt ? 'Transcribe' : (isFile ? 'Convert' : 'Download');
-    if (isTxt) updateTranscriptHint();
+    else if (isTxt) DOWNLOAD_BTN.textContent = 'Transcribe';
+    else if (isFile) DOWNLOAD_BTN.textContent = 'Convert';
+    else DOWNLOAD_BTN.textContent = (showAlso && ALSO_TXT.checked)
+      ? 'Download + transcript' : 'Download';
+    if (showTranscript) updateTranscriptHint();
   }
+
+  ALSO_TXT.addEventListener('change', () => {
+    saveConfig({also_transcribe: ALSO_TXT.checked});
+    syncOptionRows();
+  });
+  MP3_TAGS.addEventListener('change', () => {
+    saveConfig({mp3_tags: MP3_TAGS.checked});
+  });
 
   fmtChips.forEach(chip => {
     chip.addEventListener('click', () => {
@@ -1214,12 +3418,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const m = modelInfo[selectedModel];
     if (!m) { TRANSCRIPT_HINT.textContent = ''; return; }
     const files = selectedSrt ? '.txt and .srt' : '.txt';
+    const also = selectedFormat !== 'txt' && ALSO_TXT.checked && !playlist;
     const where = playlist
       ? ` One ${files} per video, in Downloads\\Y2obi\\${playlist.folder || playlist.title}. Videos already transcribed there are skipped.`
-      : ` Saves ${files}.`;
+      : ` Saves ${files}.`
+        + (also ? ' Runs after the download on the saved file, so the audio is not fetched twice.' : '');
     TRANSCRIPT_HINT.textContent = m.installed
       ? 'Runs offline on your machine. Long videos take a while.' + where
-      : `First run downloads the ${m.label.toLowerCase()} model (~${m.size_mb} MB), once. After that it works offline.`;
+      : `First run downloads the ${m.label.toLowerCase()} model (~${m.size_mb} MB), once. After that it works offline.` + where;
   }
 
   // The range toggle only means something when there are stamps to shape, and
@@ -1402,20 +3608,24 @@ document.addEventListener('DOMContentLoaded', () => {
     const panel = document.createElement('div');
     panel.className = 'models-panel';
     panel.id = 'onboardPanel';
+    panel.setAttribute('aria-labelledby', 'onboardTitle');
     document.body.appendChild(back);
     document.body.appendChild(panel);
 
+    let closed = false;
     const finish = (startDownload) => {
+      if (closed) return;
+      closed = true;
       saveConfig({onboarded: true, model: chosenModel, device: chosenDevice});
       selectedModel = chosenModel;
-      panel.remove(); back.remove();
-      document.removeEventListener('keydown', onKey);
-      loadTranscribeModels().then(() => {
-        if (startDownload) { openSettings(); downloadFromPanel(chosenModel); }
+      closeModal(panel, back, () => {
+        loadTranscribeModels().then(() => {
+          if (startDownload) { openSettings(); downloadFromPanel(chosenModel); }
+        });
       });
     };
     const onKey = e => { if (e.key === 'Escape') finish(false); };
-    document.addEventListener('keydown', onKey);
+    panel.addEventListener('keydown', onKey);
 
     const modelCards = d.models.filter(m => m.offered || m.installed).map(m => `
       <button type="button" class="opt-card${m.name === chosenModel ? ' sel' : ''}" data-model="${m.name}">
@@ -1427,7 +3637,7 @@ document.addEventListener('DOMContentLoaded', () => {
       </button>`).join('');
 
     panel.innerHTML = `
-      <div class="models-head"><h3>Welcome to Y2obi</h3></div>
+      <div class="models-head"><h3 id="onboardTitle">Welcome to Y2obi</h3></div>
       <div class="ob-lead">
         Downloading videos and audio works right away — nothing to set up.
         Transcribing to text needs a speech model, which is downloaded once and
@@ -1459,7 +3669,7 @@ document.addEventListener('DOMContentLoaded', () => {
       </div>
       <div class="ob-actions">
         <button type="button" class="mini-btn" id="obLater">Not now</button>
-        <button type="button" class="mini-btn primary" id="obGet">Download model</button>
+        <button type="button" class="mini-btn primary" id="obGet" data-autofocus>Download model</button>
       </div>`;
 
     panel.querySelectorAll('[data-model]').forEach(b => b.addEventListener('click', () => {
@@ -1486,10 +3696,11 @@ document.addEventListener('DOMContentLoaded', () => {
       finish(!(m && m.installed));
     });
     panel.querySelector('#obLater').addEventListener('click', () => finish(false));
+    showModal(panel, back);
   }
 
   // --- models panel ------------------------------------------------------
-  $('settingsLink').addEventListener('click', openSettings);
+
   $('settingsBtn').addEventListener('click', openSettings);
 
   // Onboarding opens the panel and starts the chosen download, so the progress
@@ -1502,29 +3713,34 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btn) btn.click();
   }
 
-  function openSettings() {
-    if (document.getElementById('settingsPanel')) return;
+  function openSettings(section) {
+    if (document.getElementById('settingsPanel')) {
+      if (section === 'updates') {
+        const el = $('setUpdateSection');
+        if (el) el.scrollIntoView({block: 'center'});
+      }
+      return;
+    }
     const back = document.createElement('div');
     back.className = 'modal-backdrop';
     back.id = 'modelsBackdrop';
     const panel = document.createElement('div');
     panel.className = 'models-panel';
     panel.id = 'settingsPanel';
+    panel.setAttribute('aria-labelledby', 'settingsTitle');
     document.body.appendChild(back);
     document.body.appendChild(panel);
-    const close = () => {
-      panel.remove(); back.remove();
-      document.removeEventListener('keydown', onKey);
-    };
+    const close = () => closeModal(panel, back);
     const onKey = e => { if (e.key === 'Escape') close(); };
-    document.addEventListener('keydown', onKey);
+    panel.addEventListener('keydown', onKey);
     back.addEventListener('click', close);
 
     function render() {
+      const scrollTop = panel.scrollTop;
       panel.innerHTML = `
         <div class="models-head">
-          <h3>Settings</h3>
-          <button class="mini-btn" id="settingsClose">Close</button>
+          <h3 id="settingsTitle">Settings</h3>
+          <button class="mini-btn" id="settingsClose" data-autofocus>Close</button>
         </div>
 
         <div class="set-section">
@@ -1545,6 +3761,24 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
 
         <div class="set-section">
+          <h4>Downloads</h4>
+          <div class="model-item">
+            <div>
+              <div class="model-title">Connections</div>
+              <div class="model-meta">More can be faster; YouTube may throttle. 4 is the default.</div>
+            </div>
+            <div class="chip-set" id="setConnections" role="radiogroup" aria-label="Download connections"></div>
+          </div>
+          <label class="set-toggle" style="margin-top:10px">
+            <input type="checkbox" id="setMp3Tags">
+            <span>
+              <div class="model-title">Tag MP3 with title, artist and cover</div>
+              <div class="model-meta">Adds metadata and the YouTube thumbnail to MP3 downloads.</div>
+            </span>
+          </label>
+        </div>
+
+        <div class="set-section">
           <h4>YouTube sign-in</h4>
           <div class="models-sub">
             Lets Y2obi act as your signed-in self, which YouTube sometimes insists on.
@@ -1562,16 +3796,7 @@ document.addEventListener('DOMContentLoaded', () => {
           </div>
         </div>
 
-        <div class="set-section">
-          <h4>Updates</h4>
-          <label class="set-toggle">
-            <input type="checkbox" id="setUpdateCheck">
-            <span>
-              <div class="model-title">Tell me when a new version is out</div>
-              <div class="model-meta" id="setUpdateMeta"></div>
-            </span>
-          </label>
-        </div>
+        <div class="set-section" id="setUpdateSection"></div>
 
         <div class="set-section">
           <h4>Storage</h4>
@@ -1701,30 +3926,15 @@ document.addEventListener('DOMContentLoaded', () => {
       api('/api/config').then(r => r.json()).then(c => {
         const el = panel.querySelector('#setLogMeta');
         if (el && c.log_dir) el.innerHTML = `<code>${escHtml(c.log_dir)}</code>`;
-
-        const box = panel.querySelector('#setUpdateCheck');
-        const meta = panel.querySelector('#setUpdateMeta');
-        if (!box) return;
-        box.checked = c.update_check !== false;
-        // Said plainly rather than buried: this app talks to nobody but YouTube,
-        // and one daily request to GitHub is a change worth naming.
-        const say = () => {
-          meta.textContent = 'You are on ' + (c.version || '?') + '. '
-            + (box.checked
-               ? 'Checks GitHub once a day. Nothing is downloaded or installed.'
-               : 'Turned off — Y2obi will not contact GitHub.');
-        };
-        say();
-        box.addEventListener('change', () => {
-          saveConfig({update_check: box.checked});
-          say();
-        });
+        renderDownloadSettings(panel, c);
       }).catch(() => {});
+      renderUpdateSection(panel.querySelector('#setUpdateSection'));
       const partialTotal = allModels.reduce((a, m) => a + (m.partial_mb || 0), 0);
       const usedTotal = allModels.reduce((a, m) => a + (m.installed ? m.disk_mb : 0), 0);
       panel.querySelector('#setStorageMeta').innerHTML =
         `<code>${escHtml(modelsDir || '%APPDATA%\\\\Y2obi\\\\models')}</code> · `
         + `${usedTotal} MB` + (partialTotal ? ` · ${partialTotal} MB unfinished` : '');
+      panel.scrollTop = scrollTop;
     }
 
     function modelRow(m) {
@@ -1913,6 +4123,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     render();
+    showModal(panel, back);
+    if (section === 'updates') {
+      const el = panel.querySelector('#setUpdateSection');
+      if (el) el.scrollIntoView({block: 'center'});
+    }
   }
 
   URL_INPUT.addEventListener('keydown', e => { if (e.key === 'Enter') onAnalyze(); });
@@ -1923,6 +4138,14 @@ document.addEventListener('DOMContentLoaded', () => {
   URL_INPUT.addEventListener('paste', e => {
     const text = (e.clipboardData || window.clipboardData)?.getData('text') || '';
     if (!text.trim()) return;
+    // Two or more links is a queue, not a search. Opening the queue with the
+    // pasted list is faster than making the user find the queue button.
+    const pasted = extractUrls(text);
+    if (pasted.length > 1) {
+      e.preventDefault();
+      openQueueModal(pasted.join('\n'));
+      return;
+    }
     e.preventDefault();
     URL_INPUT.value = text.trim();
     syncUrlClear();
@@ -1932,20 +4155,23 @@ document.addEventListener('DOMContentLoaded', () => {
   ANALYZE_BTN.addEventListener('click', onAnalyze);
   DOWNLOAD_BTN.addEventListener('click', () => startDownload(selectedFormat));
   CANCEL_BTN.addEventListener('click', onCancel);
-  DETAILS_BTN.addEventListener('click', showDetails);
-  const OPEN_FOLDER  = $('openFolderLink');
-  OPEN_FOLDER.addEventListener('click', () => api('/api/open_folder', { method: 'POST' }));
+
 
   // The server resolves the path from the task record, so these only name a task.
-  function openResult(reveal) {
+  function openResult(reveal, which) {
     if (!taskId) return;
-    api('/api/open_file/' + taskId + (reveal ? '?reveal=1' : ''), { method: 'POST' })
+    const q = [];
+    if (reveal) q.push('reveal=1');
+    if (which) q.push('which=' + encodeURIComponent(which));
+    const suffix = q.length ? '?' + q.join('&') : '';
+    api('/api/open_file/' + taskId + suffix, { method: 'POST' })
       .then(r => r.json())
       .then(d => { if (!d.ok) toast(d.reason || 'Could not open the file'); })
       .catch(() => toast('Could not open the file'));
   }
   OPEN_FILE_BTN.addEventListener('click', () => openResult(false));
   REVEAL_BTN.addEventListener('click', () => openResult(true));
+  OPEN_TRANSCRIPT_BTN.addEventListener('click', () => openResult(false, 'transcript'));
 
   COOKIE_LINK.addEventListener('click', openSettings);
 
@@ -1954,7 +4180,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function syncCookieBadge() {
     // "Cookies" is jargon. What the user cares about is whether the app can act
     // as their signed-in self on YouTube.
-    COOKIE_LINK.textContent = cookiesLoaded
+    COOKIE_TEXT.textContent = cookiesLoaded
       ? 'YouTube: connected' + (cookieMethod && cookieMethod !== 'on' && cookieMethod !== 'file'
           ? ' (' + cookieMethod + ')' : '')
       : 'YouTube: not connected';
@@ -2012,7 +4238,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('keydown', onMenuKey);
     const doExport = (browser) => {
       menu.remove();
-      COOKIE_LINK.textContent = 'Connecting...';
+      COOKIE_TEXT.textContent = 'Connecting...';
       api('/api/cookies/export', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({browser}) })
         .then(r => r.json())
         .then(d => {
@@ -2025,7 +4251,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // browser buttons below hit App-Bound Encryption on Edge, Chrome and Brave.
     document.getElementById('signinWindow').onclick = () => {
       menu.remove();
-      COOKIE_LINK.textContent = 'Waiting for the sign-in window...';
+      COOKIE_TEXT.textContent = 'Waiting for the sign-in window...';
       signInToYouTube()
         .then(() => toast('Signed in to YouTube'))
         .catch(err => { toast(err.message); syncCookieBadge(); });
@@ -2057,9 +4283,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   checkCookies();
 
+  let toastTimer = null;
   function toast(msg) {
-    TOAST.textContent = msg; TOAST.classList.add('show');
-    setTimeout(() => TOAST.classList.remove('show'), 2500);
+    TOAST.textContent = msg;
+    // Re-trigger the entrance even when a second toast arrives immediately;
+    // without the reflow the class is already there and nothing animates.
+    TOAST.classList.remove('show');
+    void TOAST.offsetWidth;
+    TOAST.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => TOAST.classList.remove('show'), 2600);
   }
 
   function showError(msg, details) {
@@ -2068,7 +4301,6 @@ document.addEventListener('DOMContentLoaded', () => {
     ERROR_ACTIONS.innerHTML = '';
     ERROR_ACTIONS.classList.remove('visible');
     ERROR_MSG.classList.add('visible');
-    DETAILS_GROUP.style.display = details ? 'flex' : 'none';
   }
 
   // "Sign in to confirm you're not a bot" is the one error with a single known
@@ -2157,15 +4389,31 @@ document.addEventListener('DOMContentLoaded', () => {
     ERROR_MSG.classList.remove('visible');
     ERROR_ACTIONS.classList.remove('visible');
     ERROR_ACTIONS.innerHTML = '';
-    DETAILS_GROUP.style.display = 'none';
     lastError = null;
   }
   function showDetails() {
     if (!lastError) return;
-    const w = window.open('', '_blank', 'width=640,height=480');
-    if (!w) { alert(lastError); return; }
-    w.document.write(`<pre style="background:#111;color:#0f0;padding:20px;font:13px/1.5 monospace;white-space:pre-wrap">${escHtml(lastError)}</pre>`);
-    w.document.close();
+    if (document.getElementById('detailsPanel')) return;
+    const back = document.createElement('div');
+    back.className = 'modal-backdrop';
+    const panel = document.createElement('div');
+    panel.className = 'models-panel';
+    panel.id = 'detailsPanel';
+    panel.setAttribute('aria-labelledby', 'detailsTitle');
+    panel.innerHTML = `
+      <div class="models-head">
+        <h3 id="detailsTitle">Error details</h3>
+        <button class="mini-btn" id="detailsClose" data-autofocus>Close</button>
+      </div>
+      <pre class="details-pre"></pre>`;
+    panel.querySelector('.details-pre').textContent = lastError;
+    document.body.appendChild(back);
+    document.body.appendChild(panel);
+    showModal(panel, back);
+    const close = () => closeModal(panel, back);
+    panel.querySelector('#detailsClose').onclick = close;
+    panel.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+    back.addEventListener('click', close);
   }
   // 127.0.0.1 counts as a secure context in Chromium, so the async clipboard is
   // available -- but it still fails when the window does not have focus, and a
@@ -2211,16 +4459,36 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
   buildQualityChips([]);
+  loadPreferences();
 
+  let analyzeTimer = null, analyzeStarted = 0;
   function setAnalyzing(busy) {
     const search = urlMode() === 'search';
     ANALYZE_BTN.disabled = busy;
-    ANALYZE_BTN.textContent = busy
-      ? (search ? 'Searching...' : 'Analyzing...')
-      : (search ? 'Search' : 'Analyze');
+    clearInterval(analyzeTimer);
+    analyzeTimer = null;
+    if (busy) {
+      analyzeStarted = Date.now();
+      ANALYZE_BTN.innerHTML = '<span class="btn-spinner"></span>'
+        + (search ? 'Searching…' : 'Analyzing…');
+      // A 15-second extraction with no moving part reads as a frozen app.
+      // After the first second the label carries the elapsed time too.
+      analyzeTimer = setInterval(() => {
+        const secs = Math.floor((Date.now() - analyzeStarted) / 1000);
+        ANALYZE_BTN.innerHTML = '<span class="btn-spinner"></span>'
+          + (search ? 'Searching ' : 'Analyzing ') + secs + 's';
+      }, 1000);
+      ANALYZE_BTN.title = 'YouTube can take a few seconds to answer.';
+    } else {
+      ANALYZE_BTN.textContent = search ? 'Search' : 'Analyze';
+      ANALYZE_BTN.title = '';
+    }
     // The status line belongs to a running job when there is one.
     if (busy && !downloading) {
       STATUS_TEXT.textContent = search ? 'Searching YouTube...' : 'Fetching video info...';
+      setAppState('analyzing');
+    } else if (!busy && !downloading) {
+      setAppState('idle');
     }
   }
 
@@ -2481,7 +4749,9 @@ document.addEventListener('DOMContentLoaded', () => {
     barRunning();
     RESULT_ROW.classList.remove('visible');
     setDownloading(true);
+    setAppState(selectedFormat === 'txt' ? 'transcribing' : 'downloading');
     updateProgress(0, 0, 0, 'Starting...');
+    requestAnimationFrame(revealProgressCard);
     api('/api/batch', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
@@ -2489,12 +4759,14 @@ document.addEventListener('DOMContentLoaded', () => {
         total: playlist.count, playlist_title: playlist.title,
         format: selectedFormat, quality: selectedQuality,
         model: selectedModel, lang: selectedLang,
+        mp3_tags: MP3_TAGS.checked,
       }),
     })
     .then(r => r.json())
     .then(data => {
       if (data.error) {
         setDownloading(false);
+        setAppState('error');
         showError(data.error);
         PROGRESS_CARD.classList.remove('visible');
         return;
@@ -2502,7 +4774,7 @@ document.addEventListener('DOMContentLoaded', () => {
       taskId = data.task_id;
       pollProgress(taskId);
     })
-    .catch(err => { setDownloading(false); showError('Network error: ' + err.message); PROGRESS_CARD.classList.remove('visible'); });
+    .catch(err => { setDownloading(false); setAppState('error'); showError('Network error: ' + err.message); PROGRESS_CARD.classList.remove('visible'); });
   }
 
   // What is left checked afterwards is exactly what did not get done, so the
@@ -2519,19 +4791,24 @@ document.addEventListener('DOMContentLoaded', () => {
     if (data.folder) {
       RESULT_ROW.classList.add('visible');
       OPEN_FILE_BTN.textContent = 'Open folder';
+      OPEN_TRANSCRIPT_BTN.style.display = 'none';
       REVEAL_BTN.style.display = 'none';
+      requestAnimationFrame(revealProgressCard);
     }
     const retry = () => startBatch();
     if (data.cancelled) {
       BAR_FILL.classList.remove(...BAR_ANIM);
       STATUS_TEXT.textContent = data.status || 'Cancelled';
+      setAppState('cancelled');
     } else if (data.error) {
       BAR_FILL.classList.remove(...BAR_ANIM);
       STATUS_TEXT.textContent = data.status || 'Error';
+      setAppState('error');
       if (data.needs_cookies) showAuthError(data.error, data.browsers, retry);
       else showError(data.error);
     } else {
       barDone();
+      setAppState('success');
       const folder = (data.folder || '').split(/[\\/]/).pop();
       STATUS_TEXT.textContent = data.status + (folder ? ` — in Downloads\\Y2obi\\${folder}` : '');
       STATUS_TEXT.classList.toggle('warn', (batchRows || []).some(r => r.note));
@@ -2541,6 +4818,7 @@ document.addEventListener('DOMContentLoaded', () => {
           + 'the button retries just those.', data.browsers, retry);
       }
     }
+    queueWake();
   }
 
   function setDownloading(busy) {
@@ -2559,6 +4837,8 @@ document.addEventListener('DOMContentLoaded', () => {
     CLIP_START.disabled = busy || !CLIP_ON.checked;
     CLIP_END.disabled = busy || !CLIP_ON.checked;
     PICK_FILE_BTN.disabled = busy;
+    ALSO_TXT.disabled = busy;
+    MP3_TAGS.disabled = busy;
     SOURCE_TABS.querySelectorAll('.src-tab').forEach(t => t.style.pointerEvents = busy ? 'none' : '');
     ANALYZE_BTN.disabled = busy;
     ACTIONS_ROW.classList.toggle('busy', busy);
@@ -2588,6 +4868,9 @@ document.addEventListener('DOMContentLoaded', () => {
     BAR_FILL.classList.remove(...BAR_ANIM);
     BAR_FILL.style.width = '100%';
     PCT_TEXT.textContent = '100%';
+    if (PROGRESS_BAR) PROGRESS_BAR.setAttribute('aria-valuenow', '100');
+    if (JOB_LINE) JOB_LINE.style.transform = 'scaleX(1)';
+    document.body.style.setProperty('--p', '1');
     PROGRESS_CARD.classList.add('done');
   }
   function barReset() {
@@ -2597,21 +4880,53 @@ document.addEventListener('DOMContentLoaded', () => {
     BAR_FILL.style.width = '0%';
     PCT_TEXT.textContent = '';
     SPEED_TEXT.textContent = '';
+    if (JOB_LINE) JOB_LINE.style.transform = 'scaleX(0)';
+    if (PROGRESS_BAR) PROGRESS_BAR.setAttribute('aria-valuenow', '0');
+    document.body.style.setProperty('--p', '0');
+  }
+
+  // The options panel can be taller than the window (the transcript rows make
+  // it so), which pushes the progress card and its Open buttons below the fold.
+  // Starting a job used to leave the user looking at a button that no longer
+  // did anything. Scroll only when the card is not already in view, so the
+  // compact layout does not jump for no reason.
+  function revealProgressCard() {
+    if (!PROGRESS_CARD || !PROGRESS_CARD.classList.contains('visible')) return;
+    const r = PROGRESS_CARD.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    if (r.top >= 8 && r.bottom <= vh - 8) return;
+    // Instant, not smooth: this runs when the card is below the fold, and a
+    // smooth scroll can be delayed while the renderer is busy with the job
+    // itself, which reads as "the button did nothing". The bar, aura and line
+    // already carry the motion; the viewport does not need to.
+    PROGRESS_CARD.scrollIntoView({block: 'nearest', behavior: 'auto'});
   }
   // Everything here is closed over by the DOMContentLoaded handler, so
   // tools/devserver.py cannot reach it. It drives the real functions through
   // this rather than re-creating the class juggling, which is the only way a
   // screenshot of a finished bar says anything about the app.
   window._y2obiBar = {running: barRunning, done: barDone, reset: barReset};
+  // Same reason: the devserver cannot call a closure function, and a screenshot
+  // of the card below the fold proves nothing about the scroll that fixes it.
+  window._y2obiRevealProgress = revealProgressCard;
 
   // A download reports bytes/s; a conversion reports ffmpeg's realtime factor
   // ("12.3x"), which is the number that actually means something there.
   function updateProgress(pct, speed, eta, status, rate) {
-    BAR_FILL.style.width = pct + '%';
-    PCT_TEXT.textContent = pct > 0 ? Math.round(pct) + '%' : '';
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    document.body.style.setProperty('--p', (clamped / 100).toFixed(3));
+    BAR_FILL.style.width = clamped + '%';
+    PCT_TEXT.textContent = clamped > 0 ? Math.round(clamped) + '%' : '';
+    if (PROGRESS_BAR) PROGRESS_BAR.setAttribute('aria-valuenow', String(Math.round(clamped)));
+    if (JOB_LINE) JOB_LINE.style.transform = 'scaleX(' + clamped / 100 + ')';
     STATUS_TEXT.textContent = status || '';
     SPEED_TEXT.textContent = [rate || fmtSpeed(speed), fmtEta(eta)]
       .filter(Boolean).join('  ');
+    const live = queuePanel && queuePanel.querySelector('#queueLive');
+    if (live) {
+      live.textContent = [status || '', pct > 0 ? Math.round(pct) + '%' : '']
+        .filter(Boolean).join(' · ');
+    }
   }
 
   function fmtSpeed(s) { if (!s||s<=0) return ''; if(s>1048576) return (s/1048576).toFixed(1)+' MB/s'; if(s>1024) return Math.round(s/1024)+' KB/s'; return Math.round(s)+' B/s'; }
@@ -2628,7 +4943,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const search = urlMode() === 'search';
     // While a request is in flight the button belongs to setAnalyzing().
     if (!ANALYZE_BTN.disabled) ANALYZE_BTN.textContent = search ? 'Search' : 'Analyze';
-    KBD_VERB.textContent = search ? 'search' : 'analyze';
+
   }
 
   // The link stays in the bar after it is analyzed. Emptying it the moment a
@@ -2685,6 +5000,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (seq !== analyzeSeq) return;
       setAnalyzing(false);
       if (data.error) {
+        setAppState('error');
         if (data.needs_cookies) { showAuthError(data.error, data.browsers, retry); }
         else { showError(data.error); }
         return;
@@ -2706,7 +5022,11 @@ document.addEventListener('DOMContentLoaded', () => {
         THUMB_IMG.src = data.thumbnail; THUMB_IMG.style.display = 'block'; THUMB_PH.style.display = 'none';
       } else {
         THUMB_IMG.style.display = 'none'; THUMB_PH.style.display = 'flex';
-        THUMB_PH.textContent = 'No thumbnail';
+        THUMB_PH.innerHTML =
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+          + 'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+          + '<path d="M15 10l4.5-2.6v9.2L15 14M4 6h11v12H4z"/></svg>'
+          + '<span class="thumb-ext">No thumbnail</span>';
       }
       buildQualityChips(data.qualities || []);
       if (data.has_audio === false) {
@@ -2749,6 +5069,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (seq !== analyzeSeq) return;
       setAnalyzing(false);
       if (data.error) {
+        setAppState('error');
         if (data.needs_cookies) { showAuthError(data.error, data.browsers, retry); }
         else { showError(data.error); }
         return;
@@ -2783,29 +5104,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  function startDownload(fmt) {
-    const isFile = sourceMode === 'file';
-    if (downloading) return;
-    if (!isFile && playlist) { startBatch(); return; }
-    if (isFile ? !localFile : (!videoInfo || !currentUrl)) return;
+  function runJob(body, meta) {
+    if (downloading) return false;
+    meta = meta || {};
     hideError();
     PROGRESS_CARD.classList.add('visible');
     barReset();
     barRunning();
     RESULT_ROW.classList.remove('visible');
+    OPEN_TRANSCRIPT_BTN.style.display = 'none';
     setDownloading(true);
+    const fmt = body.format;
+    if (fmt === 'txt') setAppState('transcribing');
+    else if (body.source === 'file') setAppState('converting');
+    else setAppState('downloading');
+    if (body.also_transcribe) meta.also = true;
+    $('jobTitle').textContent = meta.title || '';
+    STATUS_TEXT.classList.remove('warn');
     updateProgress(0, 0, 0, 'Starting...');
-    const body = isFile
-      ? {source: 'file', path: localFile.path, format: fmt, height: selectedHeight}
-      : {url: currentUrl, format: fmt,
-         quality: (fmt === 'mp3' || fmt === 'txt') ? 'Best' : selectedQuality};
-    if (fmt === 'txt') { body.model = selectedModel; body.lang = selectedLang; }
-    const clip = clipState();
-    if (CLIP_ON.checked && clip.ok && (clip.start || clip.end)) {
-      body.clip_start = clip.start;
-      body.clip_end = clip.end;
-    }
-
+    requestAnimationFrame(revealProgressCard);
     api('/api/download', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(body),
@@ -2814,57 +5131,126 @@ document.addEventListener('DOMContentLoaded', () => {
     .then(data => {
       if (data.error) {
         setDownloading(false);
-        showError(data.error);
         PROGRESS_CARD.classList.remove('visible');
+        setAppState('error');
+        if (data.needs_cookies) showAuthError(data.error, data.browsers, meta.retry);
+        else showError(data.error);
+        if (meta.onFail) meta.onFail(data); else queueWake();
         return;
       }
       taskId = data.task_id;
-      pollProgress(taskId);
+      if (meta.onStart) meta.onStart(data);
+      pollProgress(taskId, meta);
     })
-    .catch(err => { setDownloading(false); showError('Network error: ' + err.message); PROGRESS_CARD.classList.remove('visible'); });
+    .catch(err => {
+      setDownloading(false);
+      PROGRESS_CARD.classList.remove('visible');
+      setAppState('error');
+      showError('Network error: ' + err.message);
+      if (meta.onFail) meta.onFail({error: err.message}); else queueWake();
+    });
+    return true;
   }
 
-  function pollProgress(id) {
+  function startDownload(fmt) {
+    const isFile = sourceMode === 'file';
+    if (downloading) return;
+    if (!isFile && playlist) { startBatch(); return; }
+    if (isFile ? !localFile : (!videoInfo || !currentUrl)) return;
+    const title = isFile ? (localFile ? localFile.name : '')
+                         : (videoInfo ? videoInfo.title : currentUrl);
+    const body = isFile
+      ? {source: 'file', path: localFile.path, format: fmt, height: selectedHeight, title}
+      : {url: currentUrl, format: fmt,
+         quality: (fmt === 'mp3' || fmt === 'txt') ? 'Best' : selectedQuality,
+         title,
+         mp3_tags: MP3_TAGS.checked};
+    if (fmt === 'txt' || (!isFile && fmt !== 'txt' && ALSO_TXT.checked && !playlist)) {
+      body.model = selectedModel;
+      body.lang = selectedLang;
+    }
+    if (!isFile && fmt !== 'txt' && !playlist) {
+      body.also_transcribe = ALSO_TXT.checked;
+    }
+    const clip = clipState();
+    if (CLIP_ON.checked && clip.ok && (clip.start || clip.end)) {
+      body.clip_start = clip.start;
+      body.clip_end = clip.end;
+    }
+    runJob(body, {title, retry: () => startDownload(fmt)});
+  }
+
+  function pollProgress(id, meta) {
+    meta = meta || {};
     if (pollTimer) clearTimeout(pollTimer);
     api('/api/progress/' + id + (batchRev !== null ? '?rev=' + batchRev : ''))
     .then(r => r.json())
     .then(data => {
-      if (data.error && !data.done) { setDownloading(false); showError(data.error); PROGRESS_CARD.classList.remove('visible'); return; }
+      if (meta.also && !data.done && !data.error && (data.percent || 0) >= 55) {
+        setAppState('transcribing');
+      }
+      if (data.error && !data.done) {
+        setDownloading(false);
+        setAppState('error');
+        showError(data.error);
+        PROGRESS_CARD.classList.remove('visible');
+        if (meta.onDone) meta.onDone(data); else queueWake();
+        return;
+      }
       updateProgress(data.percent, data.speed, data.eta, data.status, data.rate);
       if (data.batch) {
         applyBatch(data.batch);
-        if (data.done) { finishBatch(data); return; }
-        pollTimer = setTimeout(() => pollProgress(id), 500);
+        if (data.done) { finishBatch(data); queueWake(); return; }
+        pollTimer = setTimeout(() => pollProgress(id, meta), 500);
         return;
       }
       if (data.done) {
         if (data.cancelled) {
           setDownloading(false); STATUS_TEXT.textContent = 'Cancelled';
+          setAppState('cancelled');
           PROGRESS_CARD.classList.remove('visible'); barReset();
         } else if (data.already_exists) {
           setDownloading(false);
+          setAppState('success');
           barDone();
-          STATUS_TEXT.textContent = 'Already downloaded — check ~/Downloads/Y2obi/';
+          STATUS_TEXT.textContent = 'Already downloaded - check ~/Downloads/Y2obi/';
           SPEED_TEXT.textContent = '';
           toast('File already exists in ~/Downloads/Y2obi/');
         } else if (data.error) {
           setDownloading(false);
+          setAppState('error');
           PROGRESS_CARD.classList.remove('visible');
-          if (data.needs_cookies) showAuthError(data.error, data.browsers, () => startDownload(selectedFormat));
-          else showError(data.error);
+          if (data.needs_cookies) {
+            showAuthError(data.error, data.browsers,
+                          meta.retry || (() => startDownload(selectedFormat)));
+          } else {
+            showError(data.error);
+          }
         } else {
           setDownloading(false);
+          setAppState(data.transcript_error ? 'error' : 'success');
           barDone();
           const extras = data.extra_filenames || [];
-          STATUS_TEXT.textContent = extras.length
-            ? 'Saved .txt + .srt to ~/Downloads/Y2obi/'
-            : (data.filename && data.filename.endsWith('.txt')
-               ? 'Saved .txt to ~/Downloads/Y2obi/' : 'Saved to ~/Downloads/Y2obi/');
+          const hasTranscript = !!data.transcript_filename;
+          STATUS_TEXT.textContent = hasTranscript
+            ? 'Saved video + transcript to ~/Downloads/Y2obi/'
+            : (extras.length
+               ? 'Saved .txt + .srt to ~/Downloads/Y2obi/'
+               : (data.filename && data.filename.endsWith('.txt')
+                  ? 'Saved .txt to ~/Downloads/Y2obi/' : 'Saved to ~/Downloads/Y2obi/'));
+          if (data.transcript_error) {
+            STATUS_TEXT.textContent = 'Video saved; transcript failed: ' + data.transcript_error;
+            STATUS_TEXT.classList.add('warn');
+            toast('Video saved, but the transcript failed');
+          }
           SPEED_TEXT.textContent = 'Done';
           RESULT_ROW.classList.toggle('visible', !!data.filename);
           REVEAL_BTN.style.display = '';
-          OPEN_FILE_BTN.textContent = data.filename && data.filename.endsWith('.txt')
-            ? 'Open transcript' : 'Open file';
+          OPEN_TRANSCRIPT_BTN.style.display = hasTranscript ? '' : 'none';
+          requestAnimationFrame(revealProgressCard);
+          OPEN_FILE_BTN.textContent = hasTranscript
+            ? 'Open video'
+            : (data.filename && data.filename.endsWith('.txt') ? 'Open transcript' : 'Open file');
           toast(data.filename ? 'Saved: ' + data.filename : 'Done! Check ~/Downloads/Y2obi/');
           // Two different stories share this field. `rename` is true when a
           // taller stream was actually in flight and got cut off -- the file is
@@ -2882,15 +5268,17 @@ document.addEventListener('DOMContentLoaded', () => {
             STATUS_TEXT.classList.add('warn');
           }
         }
+        if (meta.onDone) meta.onDone(data); else queueWake();
         return;
       }
-      pollTimer = setTimeout(() => pollProgress(id), 500);
+      pollTimer = setTimeout(() => pollProgress(id, meta), 500);
     })
-    .catch(() => { pollTimer = setTimeout(() => pollProgress(id), 1000); });
+    .catch(() => { pollTimer = setTimeout(() => pollProgress(id, meta), 1000); });
   }
 
   function onCancel() {
     if (!taskId) return;
+    setAppState('cancelled');
     api('/api/cancel/' + taskId, {method: 'POST'})
       .then(() => STATUS_TEXT.textContent = 'Cancelling...')
       .catch(() => {});

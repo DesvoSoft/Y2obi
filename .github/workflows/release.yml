@@ -178,6 +178,13 @@ jobs:
         run: |
           $hash = (Get-FileHash -Path Y2obi-win.zip -Algorithm SHA256).Hash
           "SHA256  $hash  Y2obi-win.zip" | Out-File -FilePath checksum.txt -Encoding utf8
+          # The in-app updater downloads the raw exe, not the zip, so it needs
+          # a checksum for exactly that file. Keeping the zip line as well
+          # keeps the manual download verifiable.
+          $exe = (Get-FileHash -Path dist/Y2obi.exe -Algorithm SHA256).Hash.ToLower()
+          "$exe  Y2obi.exe" | Out-File -FilePath Y2obi.exe.sha256 -Encoding ascii
+          Get-Content checksum.txt
+          Get-Content Y2obi.exe.sha256
 
       # On a manual run there is no tag to attach a release to, so keep the build
       # as a downloadable artifact instead. This is what makes a rehearsal useful.
@@ -188,8 +195,28 @@ jobs:
           name: Y2obi-win
           path: |
             Y2obi-win.zip
+            dist/Y2obi.exe
+            Y2obi.exe.sha256
             checksum.txt
             build-info.txt
+
+      # The release body is a file in the tree, not a heredoc in this workflow,
+      # because the same text is what the in-app updater shows. Writing it in
+      # RELEASE_NOTES.md means the release description is reviewed in the same
+      # diff as the code it describes, instead of being typed on github.com
+      # afterwards. A body_path replaces `body` entirely, so the SmartScreen
+      # warning lives in that file too.
+      - name: The release notes are for this tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          # A stale RELEASE_NOTES.md would ship the previous release's news under
+          # the new version number, which is worse than shipping no notes at all.
+          $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+          $notes = Get-Content RELEASE_NOTES.md -Raw
+          if ($notes -notmatch [regex]::Escape("Y2obi $tag")) {
+            throw "RELEASE_NOTES.md does not mention Y2obi $tag; update it before tagging"
+          }
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -197,28 +224,9 @@ jobs:
         with:
           files: |
             Y2obi-win.zip
+            dist/Y2obi.exe
+            Y2obi.exe.sha256
             checksum.txt
             build-info.txt
-          generate_release_notes: true
-          body: |
-            > **Windows blocked the download or shows a SmartScreen warning?**
-            > That's expected for an unsigned app, not a sign of malware.
-            >
-            > Y2obi is built by an independent developer, and a Windows
-            > code-signing certificate is a recurring cost this project doesn't
-            > justify yet. Without one, Windows has no publisher to vouch for and
-            > warns about any new executable until enough people have run it.
-            >
-            > If that leaves you uneasy, don't take my word for it: **the whole
-            > source is here to read**, this release was built by a
-            > [public GitHub Actions workflow](https://github.com/DesvoSoft/Y2obi/blob/main/.github/workflows/release.yml)
-            > you can inspect, and `checksum.txt` lets you verify the download is
-            > byte-for-byte what CI produced. You can also skip the exe entirely
-            > and [run it from source](https://github.com/DesvoSoft/Y2obi#run-from-source).
-            >
-            > See the [Download](https://github.com/DesvoSoft/Y2obi#download)
-            > section of the README for how to get past the warning.
+          body_path: RELEASE_NOTES.md
 
-            <!-- The generated notes above are a commit list. Write the release
-                 description by hand afterwards: what changed for someone using
-                 the app, not what changed in the tree. -->

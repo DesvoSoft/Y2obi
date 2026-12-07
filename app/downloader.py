@@ -45,9 +45,15 @@ AUDIO_FORMAT = ("bestaudio/best*[acodec!=none][protocol^=m3u8]"
 # One client per rung, never a pair. yt-dlp merges the formats of every client
 # in a rung, so pairing a working client with a blocked one poisons the list:
 # android_vr + mweb analyzed fine and then failed the actual fetch with HTTP 403,
-# because the selected format came from the blocked half. Measured against a live
-# video: android_vr alone gives 31 formats and fetches 206, android gives 5 and
-# fetches, and mweb/web_safari/web/tv/ios/web_embedded are all bot-blocked.
+# because the selected format came from the blocked half.
+#
+# Measured 2026-12-06 on D968qfUZMUE, the video that failed on yt-dlp 2026.7.4
+# with `android_vr` 403 and SABR-only Android/web formats. On 2026.12.6 with no
+# cookies: visionos 48 formats and the audio in 1.9s, tv_samsung 48 and 9.6s,
+# tv "The page needs to be reloaded", web raised an internal unbound-variable
+# error, android_vr still 403. The new default pair is (tv_samsung, visionos);
+# these two rungs are the same clients, one per rung so an error names the one
+# that failed. The JS challenge is solved through the bundled deno.
 #
 # Player clients tried in order, for both analyze and download. Every name here
 # must exist in the installed yt-dlp: it drops unknown ones with a warning and
@@ -55,21 +61,16 @@ AUDIO_FORMAT = ("bestaudio/best*[acodec!=none][protocol^=m3u8]"
 # wasted extraction attempt. tests/test_downloader.py checks them against the
 # installed version, because yt-dlp removes clients between releases and
 # tv_embedded had already gone that way unnoticed.
-#
-# They must stay the same ladder: pinning downloads to the first pair alone made any video that
-# only resolved via tv_embedded/web analyze fine and then fail at download.
-PLAYER_CLIENTS = (['android_vr'], ['android'], ['web_safari'], ['web'])
+PLAYER_CLIENTS = (['visionos'], ['tv_samsung'])
 
-# The ladder for a signed-in session. android_vr and android refuse cookies:
-# yt-dlp drops them with a warning, leaves the rung empty and fails it with "No
-# player clients have been requested", so a session made the two rungs that
-# work anonymously into wasted attempts. These accept cookies but need the JS
-# challenge solver (deno + yt-dlp-ejs); without it they return thumbnails only.
-# Measured 2026-10-02 on aXRImge9EH4 with a real session: web_safari 25 formats
-# with audio, web 1 (format 18), tv_downgraded "The page needs to be reloaded".
+# The ladder for a signed-in session. visionos refuses cookies, so it stays in
+# the anonymous half. tv_downgraded is what 2026.12.6 uses for authed requests;
+# web_safari is the cookie-capable fallback. `web` is deliberately absent: on
+# 2026.12.6 it raises `cannot access local variable 'new_player_ytcfg'`, and an
+# unexpected error aborts the ladder instead of moving to the next rung.
 # The anonymous ladder runs after these, without the cookies, so an expired
 # session costs time rather than the download.
-AUTHED_CLIENTS = (['web_safari'], ['web'])
+AUTHED_CLIENTS = (['tv_downgraded'], ['web_safari'])
 
 # Signed-in web_safari offers no audio-only stream, only HLS with video, and
 # plain "best" then means a 780 MB 1080p file to get 24 minutes of speech. The
@@ -541,10 +542,18 @@ def _name_tmpl(name):
 
 
 class Downloader:
-    def __init__(self, ffmpeg_path="ffmpeg", cookies=None, deno=None):
+    def __init__(self, ffmpeg_path="ffmpeg", cookies=None, deno=None, connections=4):
         self.ffmpeg_path = ffmpeg_path
         self.cookies = cookies
         self.deno = deno
+        try:
+            connections = int(connections)
+        except (TypeError, ValueError):
+            connections = 4
+        # Four fragmented ranges is the sweet spot measured on YouTube: more
+        # than that starts to look like scraping and gets throttled, one leaves
+        # most of the link idle. Callers can still ask for 1 or 8.
+        self.connections = max(1, min(connections, 8))
         self._progress_cb = None
         self._status_cb = None
         self._cancel = False
@@ -780,6 +789,7 @@ class Downloader:
             'nooverwrites': True,
             'socket_timeout': 30,
             'noplaylist': True,
+            'concurrent_fragment_downloads': self.connections,
             'progress_hooks': [self._hook],
             'postprocessor_hooks': [self._pp_hook],
         }
@@ -844,7 +854,7 @@ class Downloader:
         attempted = 0  # tallest stream a failed rung was already fetching
         last_err = None
         # The first error's text is the precise one, but a block reported by a
-        # later rung is still a block: android_vr answering 403 and android then
+        # later rung is still a block: one client answering 403 and the next
         # serving a truncated stub must reach the user as "sign in", not as 403.
         blocked = auth = False
         for clients, use_cookies in self._ladder():
@@ -949,18 +959,39 @@ class Downloader:
             **self._clip_opts(clip),
         }, wanted_height=max_h), qlabel)
 
-    def download_mp3(self, url, output_dir, clip=None, name=None):
+    def download_mp3(self, url, output_dir, clip=None, name=None, tags=True):
         template = os.path.join(output_dir, f"{_name_tmpl(name)}{clip_label(clip)}.%(ext)s")
-        return self._run_download(url, template, {
+        postprocessors = [{
+            'key': 'FFmpegExtractAudio',
+            'preferredcodec': 'mp3',
+            'preferredquality': '320',
+        }]
+        opts = {
             'format': AUDIO_FORMAT,
             'format_sort': AUDIO_SORT,
-            'postprocessors': [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '320',
-            }],
             **self._clip_opts(clip),
-        })
+        }
+        if tags:
+            # Title/artist/album first, then the cover. EmbedThumbnail goes last
+            # because it rewrites the file with ffmpeg's ID3 cover stream; doing
+            # it before the metadata tags would only make the final copy lose
+            # the tags. EMBEDTHUMBNAIL handles "no thumbnail" as a warning.
+            postprocessors += [
+                {'key': 'FFmpegMetadata', 'add_metadata': True},
+                {'key': 'EmbedThumbnail', 'already_have_thumbnail': False},
+            ]
+            opts['writethumbnail'] = True
+        opts['postprocessors'] = postprocessors
+        before = self._image_snapshot(output_dir) if tags else set()
+        try:
+            return self._run_download(url, template, opts)
+        finally:
+            # yt-dlp writes the cover beside the MP3 before it embeds it. If
+            # the download/cancel fails first, EmbedThumbnail never runs and
+            # the .webp stays in Downloads forever; a real failed download did
+            # exactly that. Delete only images this run created.
+            if tags:
+                self._discard_new_images(output_dir, before)
 
     def download_audio_raw(self, url, output_dir, clip=None):
         """bestaudio with no re-encode — input for transcription.
@@ -979,6 +1010,31 @@ class Downloader:
                                   {'format': AUDIO_FORMAT, 'format_sort': AUDIO_SORT,
                                    **self._clip_opts(clip)},
                                   what="audio download")
+
+    _THUMB_EXTS = ('.webp', '.jpg', '.jpeg', '.png')
+
+    def _image_snapshot(self, folder):
+        """Names of cover images already in `folder`, before a tagged MP3 run.
+
+        yt-dlp writes the thumbnail beside the audio before EmbedThumbnail
+        folds it into the file; a failed or cancelled job leaves it there. The
+        snapshot is what lets the cleanup delete only images this run created.
+        """
+        try:
+            return {
+                entry.name for entry in os.scandir(folder)
+                if entry.is_file()
+                and os.path.splitext(entry.name)[1].lower() in self._THUMB_EXTS
+            }
+        except OSError:
+            return set()
+
+    def _discard_new_images(self, folder, before):
+        for name in self._image_snapshot(folder) - before:
+            try:
+                os.unlink(os.path.join(folder, name))
+            except OSError:
+                pass
 
     def _discard_partials(self):
         """Delete what a failed rung left behind.

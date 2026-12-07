@@ -26,13 +26,32 @@ from app import converter
 from app import transcriber
 from app.binaries import get_whisper_cli, get_deno
 from app import diagnostics
+from app import history
 from app import updates
-from app.version import VERSION
+from app.version import VERSION, is_newer
 
 _lock = threading.Lock()
+_config_lock = threading.RLock()
 tasks = {}
 _model_locks = {}      # model name -> Lock, serialising downloads of that model
 _model_downloads = {}  # model name -> task_id of the in-flight panel download
+
+# One update download at a time. This is separate from `tasks` on purpose: it
+# is network-only, it must not trip the one-media-job rule, and its state has
+# to survive the dialog being closed.
+_update_lock = threading.Lock()
+_update_dl = {
+    "phase": "idle",       # idle | downloading | ready | installing | error
+    "percent": 0.0,
+    "got": 0,
+    "total": 0,
+    "speed": 0,
+    "error": None,
+    "note": None,
+    "cancel": None,
+    "_last_at": 0,
+    "_last_got": 0,
+}
 
 # How long a finished task stays pollable. The dict lives as long as the
 # process, so without a sweep a long session leaks one entry per download.
@@ -82,6 +101,17 @@ def _require_token():
 BLOCKED = (AuthRequired, StreamsUnavailable)
 
 
+def _body():
+    """The JSON object a request sent, or {}. A list or a string is not one.
+
+    Every route used to do `request.json or {}` and then call `.get()` on the
+    result; a malformed body with a list turned that into a 500. One helper
+    keeps the routes honest and the error a 400-shaped one.
+    """
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
 def _refresh_cookies():
     """Re-read cookies from the browser the user already approved.
 
@@ -120,7 +150,8 @@ def _make_dl():
     # visitor id, and handing YouTube one that has already been throttled makes
     # the block stick instead of lifting it.
     cookies = COOKIES_PATH if has_session_cookies(COOKIES_PATH) else None
-    return Downloader(_ffmpeg_path, cookies=cookies, deno=get_deno())
+    return Downloader(_ffmpeg_path, cookies=cookies, deno=get_deno(),
+                      connections=_connections())
 
 
 def _progress_cb(task_id):
@@ -216,7 +247,7 @@ def _playlist_response(url):
 def playlist():
     """List a playlist by id: the "load the whole playlist" button on a video
     whose URL carried &list=."""
-    list_id = str((request.json or {}).get("list_id", "")).strip()
+    list_id = str(_body().get("list_id") or "").strip()
     if not list_id or playlist_ref(_playlist_url(list_id))[0] != list_id:
         return jsonify({"error": "Playlist id required"}), 400
     return _playlist_response(_playlist_url(list_id))
@@ -226,7 +257,7 @@ def playlist():
 def search():
     """YouTube search: ids and titles only, so a "find X and transcribe it" run
     is one call instead of a page of scraping somewhere else."""
-    data = request.json or {}
+    data = _body()
     query = str(data.get("query", "")).strip()
     if not query:
         return jsonify({"error": "Search text required"}), 400
@@ -255,7 +286,7 @@ def search():
 
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
-    url = (request.json or {}).get("url", "").strip()
+    url = str(_body().get("url") or "").strip()
     if not url:
         return jsonify({"error": "URL required"}), 400
     list_id, has_video = playlist_ref(url)
@@ -417,8 +448,8 @@ def cookie_browsers():
 
 @app.route("/api/cookies/export", methods=["POST"])
 def export_cookies():
-    data = request.json or {}
-    browser = data.get("browser", "").strip().lower()
+    data = _body()
+    browser = str(data.get("browser") or "").strip().lower()
     allowed = {"firefox", "edge", "brave", "chrome", "chromium", "opera", "vivaldi"}
     if browser not in allowed:
         return jsonify({"ok": False, "reason": f"Unknown browser: {browser}"}), 400
@@ -614,8 +645,8 @@ def download_model(name):
     return jsonify({"task_id": task_id})
 
 
-def _config():
-    """User preferences from %APPDATA%/Y2obi/config.json.
+def _read_config():
+    """The file on disk, or {} if it is missing or unreadable.
 
     Kept server-side rather than in localStorage because the server needs the
     default model too, and a corrupt or hand-edited file must never stop the
@@ -627,6 +658,42 @@ def _config():
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _config():
+    return _read_config()
+
+
+def _write_config(cfg):
+    """Write config.json atomically.
+
+    A direct `open(..., "w")` truncates the file before the new bytes land, so
+    a crash or a full disk leaves an empty config and the user loses every
+    setting. A sibling temp file plus os.replace is atomic on Windows and
+    costs nothing.
+    """
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    # Unique per process: the window and a CLI server can both write config,
+    # and a shared .tmp name would let one process replace the other's partial
+    # file. The lock below only serialises writers inside this process.
+    tmp = f"{CONFIG_PATH}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def _save_config_patch(patch):
+    """Merge `patch` into config.json without losing a concurrent write.
+
+    The update check runs on its own thread and saves its answer while the page
+    may be saving onboarding choices. Two read-modify-write cycles used to be
+    able to overwrite each other; the lock serialises them.
+    """
+    with _config_lock:
+        cfg = _read_config()
+        cfg.update(patch)
+        _write_config(cfg)
+        return cfg
 
 
 def _device():
@@ -659,16 +726,23 @@ def _gpu_index():
     return idx if any(d["index"] == idx for d in devices) else 0
 
 
-def _save_config_key(key, value):
-    """Persist one key without disturbing the rest of the file."""
-    cfg = _config()
-    cfg[key] = value
+def _connections():
+    """How many fragmented ranges yt-dlp may fetch at once.
+
+    Four is the default; 1 is for metered links, 8 for people who know their
+    connection and YouTube's patience. Anything else falls back to four rather
+    than letting a hand-edited config make an absurd number of connections.
+    """
     try:
-        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-    except OSError:
-        pass
+        value = int(_config().get("connections", 4))
+    except (TypeError, ValueError):
+        return 4
+    return value if value in (1, 4, 8) else 4
+
+
+def _mp3_tags():
+    """Metadata and cover art on MP3 downloads. On unless turned off."""
+    return _config().get("mp3_tags", True) is not False
 
 
 def _ts_interval():
@@ -705,6 +779,9 @@ def get_config():
         **_transcript_opts(),
         "device": _device(),
         "gpu_index": _gpu_index(),
+        "connections": _connections(),
+        "mp3_tags": _mp3_tags(),
+        "also_transcribe": bool(cfg.get("also_transcribe")),
         "onboarded": bool(cfg.get("onboarded")),
         "log_dir": diagnostics.log_dir(),
         "update_check": bool(cfg.get("update_check", True)),
@@ -714,58 +791,74 @@ def get_config():
 
 @app.route("/api/config", methods=["POST"])
 def set_config():
-    data = request.json or {}
-    cfg = _config()
-    if "model" in data:
-        if not transcriber.MODELS.get(data["model"]):
-            return jsonify({"ok": False, "reason": "Unknown model"}), 400
-        cfg["model"] = data["model"]
-    if "lang" in data:
-        # whisper takes any ISO-639-1 code, so the list stays open — but junk
-        # would only surface as a whisper failure minutes into a transcription.
-        lang = str(data["lang"]).strip().lower()
-        if lang != "auto" and not re.fullmatch(r"[a-z]{2}", lang):
-            return jsonify({"ok": False, "reason": f"Unknown language: {lang}"}), 400
-        cfg["lang"] = lang
-    if "ts_interval" in data:
-        # A closed set rather than any number: the transcript is written once and
-        # kept, so a typo here would quietly produce a file stamped every second.
+    data = _body()
+    with _config_lock:
+        cfg = _read_config()
+        if "model" in data:
+            if not transcriber.MODELS.get(data["model"]):
+                return jsonify({"ok": False, "reason": "Unknown model"}), 400
+            cfg["model"] = data["model"]
+        if "lang" in data:
+            # whisper takes any ISO-639-1 code, so the list stays open — but junk
+            # would only surface as a whisper failure minutes into a transcription.
+            lang = str(data["lang"]).strip().lower()
+            if lang != "auto" and not re.fullmatch(r"[a-z]{2}", lang):
+                return jsonify({"ok": False, "reason": f"Unknown language: {lang}"}), 400
+            cfg["lang"] = lang
+        if "ts_interval" in data:
+            # A closed set rather than any number: the transcript is written once and
+            # kept, so a typo here would quietly produce a file stamped every second.
+            try:
+                ts = int(data["ts_interval"])
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "reason": "ts_interval must be a number"}), 400
+            if ts not in transcriber.TS_INTERVALS:
+                return jsonify({"ok": False,
+                                "reason": f"Unsupported timestamp interval: {ts}"}), 400
+            cfg["ts_interval"] = ts
+        for key in ("srt", "ts_ranges"):
+            if key in data:
+                if not isinstance(data[key], bool):
+                    return jsonify({"ok": False, "reason": f"{key} must be true or false"}), 400
+                cfg[key] = data[key]
+        if "device" in data:
+            device = str(data["device"]).strip().lower()
+            if device not in ("cpu", "gpu"):
+                return jsonify({"ok": False, "reason": f"Unknown device: {device}"}), 400
+            if device == "gpu" and not transcriber.gpu_backend(get_whisper_cli()):
+                return jsonify({"ok": False,
+                                "reason": "This build has no GPU backend"}), 400
+            cfg["device"] = device
+        if "gpu_index" in data:
+            try:
+                cfg["gpu_index"] = int(data["gpu_index"])
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "reason": "gpu_index must be a number"}), 400
+        if "connections" in data:
+            try:
+                connections = int(data["connections"])
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "reason": "connections must be a number"}), 400
+            if connections not in (1, 4, 8):
+                return jsonify({"ok": False,
+                                "reason": "connections must be 1, 4 or 8"}), 400
+            cfg["connections"] = connections
+        if "mp3_tags" in data:
+            if not isinstance(data["mp3_tags"], bool):
+                return jsonify({"ok": False, "reason": "mp3_tags must be true or false"}), 400
+            cfg["mp3_tags"] = data["mp3_tags"]
+        if "also_transcribe" in data:
+            if not isinstance(data["also_transcribe"], bool):
+                return jsonify({"ok": False, "reason": "also_transcribe must be true or false"}), 400
+            cfg["also_transcribe"] = data["also_transcribe"]
+        if "update_check" in data:
+            cfg["update_check"] = bool(data["update_check"])
+        if "onboarded" in data:
+            cfg["onboarded"] = bool(data["onboarded"])
         try:
-            ts = int(data["ts_interval"])
-        except (TypeError, ValueError):
-            return jsonify({"ok": False, "reason": "ts_interval must be a number"}), 400
-        if ts not in transcriber.TS_INTERVALS:
-            return jsonify({"ok": False,
-                            "reason": f"Unsupported timestamp interval: {ts}"}), 400
-        cfg["ts_interval"] = ts
-    for key in ("srt", "ts_ranges"):
-        if key in data:
-            if not isinstance(data[key], bool):
-                return jsonify({"ok": False, "reason": f"{key} must be true or false"}), 400
-            cfg[key] = data[key]
-    if "device" in data:
-        device = str(data["device"]).strip().lower()
-        if device not in ("cpu", "gpu"):
-            return jsonify({"ok": False, "reason": f"Unknown device: {device}"}), 400
-        if device == "gpu" and not transcriber.gpu_backend(get_whisper_cli()):
-            return jsonify({"ok": False,
-                            "reason": "This build has no GPU backend"}), 400
-        cfg["device"] = device
-    if "gpu_index" in data:
-        try:
-            cfg["gpu_index"] = int(data["gpu_index"])
-        except (TypeError, ValueError):
-            return jsonify({"ok": False, "reason": "gpu_index must be a number"}), 400
-    if "update_check" in data:
-        cfg["update_check"] = bool(data["update_check"])
-    if "onboarded" in data:
-        cfg["onboarded"] = bool(data["onboarded"])
-    try:
-        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
-    except OSError as e:
-        return jsonify({"ok": False, "reason": str(e)}), 500
+            _write_config(cfg)
+        except OSError as e:
+            return jsonify({"ok": False, "reason": str(e)}), 500
     return jsonify({"ok": True, "config": cfg})
 
 
@@ -798,6 +891,54 @@ def _set(task_id, **kw):
         t = tasks.get(task_id)
         if t:
             t.update(kw)
+
+
+def _record_history(task_id):
+    """Copy a finished task into the durable history file.
+
+    The task dictionary is swept after 15 minutes; this is what lets the user
+    find the file after that. Only tasks that produced something are recorded,
+    and a task can be recorded twice without duplicating its entry.
+    """
+    with _lock:
+        task = dict(tasks.get(task_id) or {})
+    if not task or not task.get("done") or not task.get("path"):
+        return
+    if task.get("already_exists"):
+        return
+    cancelled = bool(task.get("cancelled"))
+    # A cancel after the media exists also carries transcript_error="Cancelled";
+    # without this order the History row said "error" for the user's own cancel.
+    err = None if cancelled else (task.get("error") or task.get("transcript_error"))
+    entry = {
+        "task": task_id,
+        "title": task.get("title") or os.path.basename(task["path"]),
+        "url": task.get("url"),
+        "path": task["path"],
+        "transcript_path": task.get("transcript_path"),
+        "format": task.get("format"),
+        "quality": task.get("quality"),
+        "kind": task.get("kind_history") or "file",
+        "status": "cancelled" if cancelled else ("error" if err else "done"),
+        "error": err,
+        "filename": os.path.basename(task["path"]),
+        "at": task.get("_done_at") or time.time(),
+    }
+    try:
+        history.add(entry)
+    except (OSError, TypeError):
+        # History is a convenience; a read-only profile must not fail the job.
+        pass
+
+
+def _open_path(path, reveal=False):
+    """Open a file/folder with its default app, or reveal it in Explorer."""
+    import subprocess
+    if reveal:
+        subprocess.Popen(_explorer_command(path),
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        os.startfile(path)
 
 
 def _fetch_audio(task_id, url, tmp_dir, clip, cancel, report, say):
@@ -843,7 +984,8 @@ def _with_downloader(task_id, cancel, report, on_status, say, run):
         _set(task_id, _dl=None, speed=0)
 
 
-def _download_item(task_id, url, out_dir, name, fmt, quality, cancel, report, say):
+def _download_item(task_id, url, out_dir, name, fmt, quality, cancel, report, say,
+                   tags=True):
     """One video of a playlist download, saved as `name` in `out_dir`.
     Returns the Downloader's `downgrade`, or None when it got what it asked for."""
     def on_status(msg):
@@ -857,7 +999,7 @@ def _download_item(task_id, url, out_dir, name, fmt, quality, cancel, report, sa
         elif fmt == "webm":
             dl.download_webm(url, out_dir, quality, name=name)
         else:
-            dl.download_mp3(url, out_dir, name=name)
+            dl.download_mp3(url, out_dir, name=name, tags=tags)
         return dl.downgrade
 
     say("Downloading...")
@@ -894,11 +1036,16 @@ def _transcribe_audio(tr, cancel, audio_path, model_path, out_prefix, lang, opts
 
 
 def _run_transcribe(task_id, src, model, lang, is_file=False, opts=None,
-                    clip=None):
+                    clip=None, progress_base=0, progress_span=100,
+                    primary_path=None, record=True):
     """Run whisper over `src` and write .txt (+ .srt) to DOWNLOAD_DIR.
 
     `src` is a YouTube URL, or a local path when `is_file` — a local file needs
     no download, so that phase drops out of the progress split entirely.
+
+    `primary_path` lets a combined download+transcribe job keep the media as the
+    task's main file and the transcript as its companion, instead of letting the
+    transcript overwrite the video in the result row.
 
     One progress bar covers the phases, so each is mapped onto its own slice of
     0-100 instead of resetting the bar. The model download only happens once
@@ -923,7 +1070,8 @@ def _run_transcribe(task_id, src, model, lang, is_file=False, opts=None,
 
     def report(phase, pct, eta=0):
         lo, hi = spans[phase]
-        _set(task_id, percent=lo + (hi - lo) * max(0.0, min(100.0, pct)) / 100.0, eta=eta)
+        inner = lo + (hi - lo) * max(0.0, min(100.0, pct)) / 100.0
+        _set(task_id, percent=progress_base + progress_span * inner / 100.0, eta=eta)
 
     tmp_dir = tempfile.mkdtemp(prefix="y2obi_src_")
     try:
@@ -952,13 +1100,39 @@ def _run_transcribe(task_id, src, model, lang, is_file=False, opts=None,
         files = _transcribe_audio(tr, cancel, audio_path, model_path, out_prefix,
                                   lang, opts or {}, lambda p, eta: report("text", p, eta),
                                   say, {"use": _device() == "gpu"})
-        _set(task_id, path=files[0], extra_files=files[1:], done=True, percent=100,
-             eta=0, status="Complete", _done_at=time.time())
+        main_path = primary_path or files[0]
+        _set(task_id, path=main_path, done=True,
+             percent=progress_base + progress_span, eta=0,
+             status="Complete", _done_at=time.time(),
+             transcript_path=files[0] if primary_path else None,
+             extra_files=files if primary_path else files[1:])
+        if record:
+            _record_history(task_id)
     except Exception as e:
         msg = str(e)
+        saved_media = bool(primary_path and os.path.exists(primary_path))
         if "Cancelled" in msg:
-            _set(task_id, cancelled=True, status="Cancelled", done=True,
+            if saved_media:
+                _set(task_id, path=primary_path, cancelled=True,
+                     transcript_error="Cancelled",
+                     status="Video saved; transcript cancelled",
+                     done=True, percent=progress_base + progress_span,
+                     _done_at=time.time())
+                if record:
+                    _record_history(task_id)
+            else:
+                _set(task_id, cancelled=True, status="Cancelled", done=True,
+                     _done_at=time.time())
+        elif saved_media:
+            # The video is on disk. Throwing the whole job away because whisper
+            # or its model failed would hide a usable result; say what happened
+            # and keep the media openable.
+            _set(task_id, path=primary_path, transcript_error=msg,
+                 status="Video saved; transcript failed",
+                 done=True, percent=progress_base + progress_span,
                  _done_at=time.time())
+            if record:
+                _record_history(task_id)
         else:
             _set(task_id, error=msg, status="Error", done=True,
                  needs_cookies=isinstance(e, BLOCKED), _done_at=time.time())
@@ -993,7 +1167,8 @@ def _batch_name(stem, fmt, quality):
     return stem
 
 
-def _run_batch(task_id, items, out_dir, model, lang, opts, fmt="txt", quality="Best"):
+def _run_batch(task_id, items, out_dir, model, lang, opts, fmt="txt", quality="Best",
+               mp3_tags=True):
     """Work through a playlist selection one video at a time, into `out_dir`.
 
     `fmt` is "txt" to transcribe, or mp4/webm/mp3 to download. One video
@@ -1083,7 +1258,7 @@ def _run_batch(task_id, items, out_dir, model, lang, opts, fmt="txt", quality="B
                 if not transcribing:
                     low = _download_item(task_id, url, out_dir, item["stem"], fmt, quality,
                                          cancel, lambda pct, _eta, _i=i: overall(_i, pct / 100.0),
-                                         say)
+                                         say, tags=mp3_tags)
                     if low:
                         # Saved as "... [360p].mp4", so a rerun tries it again.
                         note = (f"Got {low['got']}p: YouTube cut the {low['wanted']}p "
@@ -1124,11 +1299,13 @@ def _run_batch(task_id, items, out_dir, model, lang, opts, fmt="txt", quality="B
                               if t.get("error")), None)
         _set(task_id, path=out_dir, done=True, percent=100, eta=0,
              status=summary(), error=first, _done_at=time.time())
+        _record_history(task_id)
     except Exception as e:
         if "Cancelled" in str(e):
             _set(task_id, path=out_dir if os.path.isdir(out_dir) else None,
                  cancelled=True, status="Cancelled · " + summary(), done=True,
                  _done_at=time.time())
+            _record_history(task_id)
         else:
             _set(task_id, error=str(e), status="Error", done=True,
                  _done_at=time.time())
@@ -1143,7 +1320,7 @@ def start_batch():
     Only video ids come from the page, never URLs: every one is rebuilt here
     as a youtube.com watch link, so this cannot be pointed anywhere else.
     """
-    data = request.json or {}
+    data = _body()
     raw = data.get("items")
     if not isinstance(raw, list) or not raw:
         return jsonify({"error": "Pick at least one video"}), 400
@@ -1185,6 +1362,7 @@ def start_batch():
         it["stem"] = f"{it['index']:0{width}d} - {safe_filename(it['title'], it['id'])}"
 
     out_dir = os.path.join(DOWNLOAD_DIR, _playlist_folder(data.get("playlist_title")))
+    playlist_title = str(data.get("playlist_title") or "").strip()[:300]
     task_id = uuid.uuid4().hex
     with _lock:
         _reap_tasks()
@@ -1199,6 +1377,10 @@ def start_batch():
             "percent": 0, "speed": 0, "eta": 0, "rate": None,
             "status": "Starting...", "done": False,
             "cancelled": False, "path": None, "kind": "media",
+            "title": playlist_title or os.path.basename(out_dir),
+            "url": None, "format": fmt, "quality": quality,
+            "kind_history": "playlist",
+            "transcript_path": None, "transcript_error": None,
             "_dl": None, "_tr": None, "_cv": None,
             "index": 0,
             "batch": [{"id": it["id"], "state": "pending", "error": None, "note": None}
@@ -1208,7 +1390,8 @@ def start_batch():
         target=_run_batch,
         args=(task_id, items, out_dir,
               data.get("model") or transcriber.DEFAULT_MODEL,
-              data.get("lang") or "auto", _transcript_opts(), fmt, quality),
+              data.get("lang") or "auto", _transcript_opts(), fmt, quality,
+              data.get("mp3_tags") if isinstance(data.get("mp3_tags"), bool) else _mp3_tags()),
         daemon=True,
     ).start()
     return jsonify({"task_id": task_id, "folder": out_dir})
@@ -1243,6 +1426,7 @@ def _run_convert(task_id, path, fmt, height):
                               progress_cb=on_pct, info=info, rate_cb=on_rate)
         _set(task_id, path=out, done=True, percent=100, eta=0,
              status="Complete", _done_at=time.time())
+        _record_history(task_id)
     except Exception as e:
         msg = str(e)
         if "Cancelled" in msg:
@@ -1261,7 +1445,7 @@ def analyze_file():
     The path only ever arrives from `Api.pick_file` in main.py, but it is still
     a client-supplied string, so it is checked before ffmpeg ever sees it.
     """
-    path = (request.json or {}).get("path", "").strip()
+    path = str(_body().get("path") or "").strip()
     if not path:
         return jsonify({"error": "Path required"}), 400
     if not os.path.isfile(path):
@@ -1276,14 +1460,75 @@ def analyze_file():
     return jsonify(info)
 
 
+def _download_media(dl, url, fmt, quality, clip, tags):
+    """The one place a single media download picks its yt-dlp method."""
+    if fmt == "mp4":
+        return dl.download_mp4(url, DOWNLOAD_DIR, quality, clip), dl.downgrade
+    if fmt == "webm":
+        return dl.download_webm(url, DOWNLOAD_DIR, quality, clip), dl.downgrade
+    return dl.download_mp3(url, DOWNLOAD_DIR, clip, tags=tags), None
+
+
+def _run_media_then_transcribe(task_id, url, fmt, quality, clip, model, lang,
+                               opts, tags):
+    """Download the media, then transcribe that same file.
+
+    The point of the combined job is that the audio is not fetched twice: the
+    MP4/MP3 on disk is what whisper reads. Progress spends 0-55 on the download
+    and 55-100 on the transcript; a failed transcript keeps the media and says
+    so in `transcript_error` instead of throwing away a perfectly good video.
+    """
+    cancel = threading.Event()
+
+    def report(pct, eta=0):
+        _set(task_id, percent=max(0.0, min(100.0, pct)) * 0.55, eta=eta)
+
+    def status(msg):
+        if msg == "__already_exists__":
+            _set(task_id, status="Already downloaded; transcribing...")
+        else:
+            _set(task_id, status=msg)
+
+    def run(dl):
+        return _download_media(dl, url, fmt, quality, clip, tags)
+
+    try:
+        media_path, downgrade = _with_downloader(
+            task_id, cancel, report, status,
+            lambda m: _set(task_id, status=m), run)
+        if not media_path or not os.path.exists(media_path):
+            raise DownloadError("The video was already there, but its file could "
+                                "not be located for transcription.")
+        _set(task_id, percent=55, status="Transcribing...", downgrade=downgrade)
+    except Exception as e:
+        if "Cancelled" in str(e):
+            _set(task_id, cancelled=True, status="Cancelled", done=True,
+                 _done_at=time.time())
+        else:
+            _set(task_id, error=str(e), status="Error", done=True,
+                 needs_cookies=isinstance(e, BLOCKED), _done_at=time.time())
+        return
+
+    _run_transcribe(task_id, media_path, model, lang, is_file=True, opts=opts,
+                    progress_base=55, progress_span=45, primary_path=media_path,
+                    record=False)
+    _record_history(task_id)
+
+
 @app.route("/api/download", methods=["POST"])
 def start_download():
-    data = request.json or {}
-    url = data.get("url", "").strip()
-    fmt = data.get("format", "mp4")
-    quality = data.get("quality", "Best")
+    data = _body()
+    url = str(data.get("url") or "").strip()
+    fmt = str(data.get("format") or "mp4")
+    quality = str(data.get("quality") or "Best")
     is_file = data.get("source") == "file"
-    path = (data.get("path") or "").strip()
+    path = str(data.get("path") or "").strip()
+    model = str(data.get("model") or transcriber.DEFAULT_MODEL)
+    lang = str(data.get("lang") or "auto").strip().lower()
+    title = str(data.get("title") or "").strip()[:300]
+    also = bool(data.get("also_transcribe")) and not is_file and fmt != "txt"
+    tags = data.get("mp3_tags") if isinstance(data.get("mp3_tags"), bool) else _mp3_tags()
+    height = data.get("height")
 
     if is_file:
         if not path or not os.path.isfile(path):
@@ -1298,6 +1543,24 @@ def start_download():
 
     if fmt not in ("mp4", "mp3", "webm", "txt"):
         return jsonify({"error": f"Unknown format: {fmt}"}), 400
+    if quality not in QUALITY_MAP:
+        # A bad value used to fall through to QUALITY_MAP.get(..., Best) and
+        # silently download the wrong quality. The batch route already rejected
+        # it; this one now agrees with the UI instead of guessing.
+        return jsonify({"error": f"Unknown quality: {quality}"}), 400
+    if model not in transcriber.MODELS:
+        return jsonify({"error": f"Unknown model: {model}"}), 400
+    if lang != "auto" and not re.fullmatch(r"[a-z]{2}", lang):
+        return jsonify({"error": f"Unknown language: {lang}"}), 400
+    if height not in (None, ""):
+        try:
+            height = int(height)
+        except (TypeError, ValueError):
+            return jsonify({"error": "height must be a number"}), 400
+        if height <= 0:
+            return jsonify({"error": "height must be positive"}), 400
+    else:
+        height = None
 
     # Rejected here rather than deep inside yt-dlp: a bad time silently
     # downloading the wrong part of a three-hour video is the failure worth
@@ -1309,11 +1572,13 @@ def start_download():
     if clip and is_file:
         # Local files go through Converter, which has no range support yet.
         return jsonify({"error": "Trimming is only available for YouTube downloads"}), 400
-    if fmt == "txt" and not get_whisper_cli():
+    if (fmt == "txt" or also) and not get_whisper_cli():
         return jsonify({"error": "Transcription engine not available in this build"}), 400
 
     task_id = uuid.uuid4().hex
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    fallback_title = os.path.basename(path) if is_file else url
+    kind = "file" if is_file else ("transcript" if fmt == "txt" else "youtube")
 
     with _lock:
         _reap_tasks()
@@ -1328,6 +1593,12 @@ def start_download():
             "percent": 0, "speed": 0, "eta": 0, "rate": None,
             "status": "Starting...", "done": False,
             "cancelled": False, "path": None, "kind": "media",
+            "title": title or fallback_title,
+            "url": None if is_file else url,
+            "source_path": path if is_file else None,
+            "format": fmt, "quality": quality, "kind_history": kind,
+            "also_transcribe": also,
+            "transcript_path": None, "transcript_error": None,
             "_dl": None, "_tr": None, "_cv": None,
         }
 
@@ -1335,17 +1606,24 @@ def start_download():
         threading.Thread(
             target=_run_transcribe,
             args=(task_id, path if is_file else url,
-                  data.get("model") or transcriber.DEFAULT_MODEL,
-                  data.get("lang") or "auto", is_file, _transcript_opts(), clip),
+                  model, lang, is_file, _transcript_opts(), clip),
             daemon=True,
         ).start()
         return jsonify({"task_id": task_id})
 
     if is_file:
-        height = data.get("height")
         threading.Thread(
             target=_run_convert,
-            args=(task_id, path, fmt, int(height) if height else None),
+            args=(task_id, path, fmt, height),
+            daemon=True,
+        ).start()
+        return jsonify({"task_id": task_id})
+
+    if also:
+        threading.Thread(
+            target=_run_media_then_transcribe,
+            args=(task_id, url, fmt, quality, clip, model, lang,
+                  _transcript_opts(), tags),
             daemon=True,
         ).start()
         return jsonify({"task_id": task_id})
@@ -1356,24 +1634,21 @@ def start_download():
         dl.set_callbacks(progress=_progress_cb(task_id), status=_status_cb(task_id))
 
         def _go(d):
-            if fmt == "mp4":
-                return d.download_mp4(url, DOWNLOAD_DIR, quality, clip), d.downgrade
-            if fmt == "webm":
-                return d.download_webm(url, DOWNLOAD_DIR, quality, clip), d.downgrade
-            return d.download_mp3(url, DOWNLOAD_DIR, clip), None
+            return _download_media(d, url, fmt, quality, clip, tags)
 
         try:
             try:
-                path, downgrade = _go(dl)
+                downloaded, downgrade = _go(dl)
             except BLOCKED:
                 # One silent retry on a refreshed session, same as analyze: the
                 # browser the user approved has probably just expired.
                 if not _refresh_cookies():
                     raise
                 _set(task_id, status="Reconnecting to YouTube...")
-                path, downgrade = _go(_make_dl())
-            _set(task_id, path=path, done=True, percent=100, status="Complete",
+                downloaded, downgrade = _go(_make_dl())
+            _set(task_id, path=downloaded, done=True, percent=100, status="Complete",
                  downgrade=downgrade, _done_at=time.time())
+            _record_history(task_id)
         except Exception as e:
             if "Cancelled" in str(e):
                 _set(task_id, cancelled=True, status="Cancelled", done=True,
@@ -1403,6 +1678,9 @@ def progress(task_id):
         "cancelled": task["cancelled"],
         "error": task.get("error"),
         "already_exists": task.get("already_exists", False),
+        "title": task.get("title") or "",
+        "format": task.get("format") or "",
+        "transcript_error": task.get("transcript_error"),
     }
     # Only once done: a playlist marks this on its first blocked video and keeps
     # going, and listing browsers spawns tasklist, which no 500 ms poll should.
@@ -1433,6 +1711,9 @@ def progress(task_id):
             resp["extra_filenames"] = [os.path.basename(p) for p in extra]
         if task.get("downgrade"):
             resp["downgrade"] = task["downgrade"]
+        if task.get("transcript_path") and os.path.exists(task["transcript_path"]):
+            resp["transcript_filename"] = os.path.basename(task["transcript_path"])
+            resp["transcript_url"] = f"/api/file/{task_id}?which=transcript"
     return jsonify(resp)
 
 
@@ -1459,9 +1740,12 @@ def cancel(task_id):
 def serve_file(task_id):
     with _lock:
         task = tasks.get(task_id)
-    if not task or not task.get("path") or not os.path.exists(task["path"]):
+    if not task:
         return jsonify({"error": "File not found"}), 404
-    return send_file(task["path"], as_attachment=True, download_name=os.path.basename(task["path"]))
+    path = task.get("transcript_path") if request.args.get("which") == "transcript" else task.get("path")
+    if not path or not os.path.exists(path):
+        return jsonify({"error": "File not found"}), 404
+    return send_file(path, as_attachment=True, download_name=os.path.basename(path))
 
 
 def _explorer_command(target):
@@ -1480,16 +1764,293 @@ def _explorer_command(target):
     return f'explorer /select,"{norm}"'
 
 
+def _save_update_state(state=None):
+    """Persist the update answer without disturbing the rest of config.json."""
+    payload = state if isinstance(state, dict) else updates.state()
+    try:
+        _save_config_patch({
+            "update_state": payload,
+            # Kept as a mirror for the old key and for anyone reading the file
+            # by hand; the nested state is what the app now trusts.
+            "update_checked_at": payload.get("checked_at", 0),
+        })
+    except OSError:
+        pass
+
+
+def _update_public():
+    """The durable answer plus the live download phase."""
+    out = updates.cached()
+    with _update_lock:
+        out.update({
+            "phase": _update_dl["phase"],
+            "percent": _update_dl["percent"],
+            "got": _update_dl["got"],
+            "total": _update_dl["total"],
+            "speed": _update_dl["speed"],
+            "note": _update_dl["note"],
+            "error": _update_dl["error"] or out.get("error"),
+        })
+    if out.get("staged") and out.get("phase") == "idle":
+        out["phase"] = "ready"
+    if not out.get("staged") and out.get("phase") == "ready":
+        out["phase"] = "idle"
+    out["newer"] = bool(out.get("latest")) and is_newer(out["latest"], VERSION)
+    return out
+
+
+def _update_progress(got, total, note=None):
+    with _update_lock:
+        now = time.time()
+        last_at = _update_dl.get("_last_at") or now
+        elapsed = max(now - last_at, 0.001)
+        speed = max(0, got - (_update_dl.get("_last_got") or 0)) / elapsed
+        _update_dl.update({
+            "got": got,
+            "total": total or _update_dl.get("total") or 0,
+            "percent": (got / total * 100.0) if total else 0.0,
+            "speed": speed,
+            "note": note,
+            "_last_at": now,
+            "_last_got": got,
+        })
+
+
 @app.route("/api/update")
 def update_status():
     """What the background check found. Never triggers one itself.
 
-    The page polls this once on load; a route that could start a network call
-    would make the first paint wait on GitHub.
+    The page asks for this on load (and again until `checked` is true), so the
+    first paint never waits on GitHub. The state is restored from config at
+    startup, which is what makes the notice survive a restart inside the
+    24-hour window.
     """
+    out = _update_public()
     if not _config().get("update_check", True):
-        return jsonify({"checked": False, "available": False, "disabled": True})
-    return jsonify(updates.cached())
+        # Turning notifications off does not erase what was already found;
+        # Settings still shows it, and a staged file can still be installed.
+        out["disabled"] = True
+        out["available"] = False
+    return jsonify(out)
+
+
+@app.route("/api/update/check", methods=["POST"])
+def update_check_now():
+    """A user-requested check. `force` bypasses the daily interval.
+
+    It still honours the network timeout; a slow GitHub shows "Checking..."
+    for at most a few seconds, and the page can retry.
+    """
+    before = updates.cached()
+    result = updates.check(current=VERSION, force=True,
+                           save_cb=_save_update_state,
+                           last_checked=updates.checked_at(), disabled=False)
+    if result.get("error") and not result.get("checked"):
+        diagnostics.write(f"[Y2obi] update check failed: {result['error']}")
+        return jsonify({"ok": False, "error": "Could not reach GitHub. "
+                         "Check your connection and try again.",
+                         "update": _update_public()}), 502
+    if result.get("available") and result.get("latest") != before.get("latest"):
+        diagnostics.write(f"[Y2obi] version {result['latest']} is available")
+    return jsonify({"ok": True, "update": _update_public()})
+
+
+@app.route("/api/update/download", methods=["POST"])
+def update_download():
+    """Fetch the new exe in the background. Network-only, so it may run beside
+    a media job; it never touches the one-job lock."""
+    state = updates.cached()
+    if not state.get("available") or not state.get("latest"):
+        return jsonify({"error": "There is no update to download."}), 400
+    staged = state.get("staged")
+    if (staged and str(staged.get("version")) == str(state["latest"])
+            and staged.get("path") and os.path.isfile(staged["path"])):
+        return jsonify({"ok": True, "already": True, "update": _update_public()})
+    asset = state.get("asset")
+    if not asset or not asset.get("url"):
+        return jsonify({"error": "This release has no build Y2obi can install "
+                                 "automatically. Use the release page."}), 400
+    # Refuse before the 100+ MB download, not after it. A source run or a
+    # read-only folder cannot be replaced; the release page is the honest path.
+    if not getattr(sys, "frozen", False) or os.name != "nt":
+        return jsonify({"error": "Automatic install is only available in the "
+                                 "Windows app. Use the release page instead."}), 400
+    if not updates.can_write_dir(os.path.dirname(os.path.abspath(sys.executable))):
+        return jsonify({"error": "Y2obi is in a folder it cannot write to. "
+                                 "Download the new version and replace the "
+                                 "file manually."}), 400
+
+    with _update_lock:
+        if _update_dl["phase"] == "downloading":
+            return jsonify({"error": "The update is already downloading."}), 409
+        cancel = threading.Event()
+        _update_dl.update({
+            "phase": "downloading", "percent": 0.0, "got": 0,
+            "total": int(asset.get("size") or 0), "speed": 0,
+            "error": None, "note": None, "cancel": cancel,
+            "_last_at": time.time(), "_last_got": 0,
+        })
+
+    latest = str(state["latest"])
+    dest = updates.staged_path(latest)
+
+    def run():
+        try:
+            info = updates.download(asset, dest, cancel=cancel,
+                                    progress=_update_progress)
+        except updates.UpdateCancelled:
+            with _update_lock:
+                _update_dl.update({"phase": "idle", "percent": 0.0,
+                                   "note": None, "error": None})
+            diagnostics.write(f"[Y2obi] update download cancelled ({latest})")
+            return
+        except Exception as e:
+            with _update_lock:
+                _update_dl.update({"phase": "error", "error": str(e)})
+            diagnostics.write(f"[Y2obi] update download failed: {e}")
+            return
+
+        staged_now = {
+            "version": latest,
+            "path": info["path"],
+            "sha256": info["sha256"],
+            "size": info["size"],
+        }
+        previous = updates.cached().get("staged")
+        if previous and previous.get("path") != staged_now["path"]:
+            updates.drop_staged(previous)
+        updates.set_staged(staged_now)
+        _save_update_state()
+        with _update_lock:
+            _update_dl.update({"phase": "ready", "percent": 100.0,
+                               "note": None, "error": None})
+        diagnostics.write(f"[Y2obi] update {latest} downloaded and verified")
+
+    threading.Thread(target=run, daemon=True, name="update-download").start()
+    return jsonify({"ok": True, "update": _update_public()})
+
+
+@app.route("/api/update/status")
+def update_download_status():
+    """The small, fast poll used while the update downloads."""
+    with _update_lock:
+        out = {k: _update_dl[k] for k in
+               ("phase", "percent", "got", "total", "speed", "note", "error")}
+    state = updates.cached()
+    out.update({
+        "latest": state.get("latest"),
+        "available": state.get("available"),
+        "staged": state.get("staged"),
+    })
+    if out.get("staged") and out.get("phase") == "idle":
+        out["phase"] = "ready"
+    return jsonify(out)
+
+
+@app.route("/api/update/cancel", methods=["POST"])
+def update_download_cancel():
+    with _update_lock:
+        cancel = _update_dl.get("cancel")
+        if _update_dl["phase"] == "downloading":
+            _update_dl["note"] = "Cancelling..."
+    if cancel:
+        cancel.set()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/update/skip", methods=["POST"])
+def update_skip():
+    data = _body()
+    version = str(data.get("version") or "").strip()
+    clear = bool(data.get("clear"))
+    with _update_lock:
+        if _update_dl["phase"] == "downloading":
+            return jsonify({"error": "Cancel the download before skipping."}), 409
+    if clear:
+        updates.set_skipped(None)
+    else:
+        if not version:
+            return jsonify({"error": "version required"}), 400
+        updates.set_skipped(version)
+        updates.discard_staged(version)
+        with _update_lock:
+            _update_dl.update({"phase": "idle", "percent": 0.0,
+                               "note": None, "error": None})
+    _save_update_state()
+    return jsonify({"ok": True, "update": _update_public()})
+
+
+@app.route("/api/update/install", methods=["POST"])
+def update_install():
+    """Hand the verified exe the job of replacing this one.
+
+    The running exe is locked by Windows, but it can be renamed. The downloaded
+    exe (already verified) is launched with `--finish-update`, waits for this
+    process to exit, copies itself beside the target, swaps, and relaunches.
+    No .cmd, no PowerShell and no installer.
+    """
+    if not getattr(sys, "frozen", False) or os.name != "nt":
+        return jsonify({"error": "Automatic install is only available in the "
+                                 "Windows app. Use the release page instead."}), 400
+    staged = updates.cached().get("staged")
+    if not staged or not staged.get("path") or not os.path.isfile(staged["path"]):
+        return jsonify({"error": "There is no downloaded update to install."}), 400
+    target = os.path.abspath(sys.executable)
+    if not updates.can_write_dir(os.path.dirname(target)):
+        return jsonify({"error": "Y2obi is in a folder it cannot write to. "
+                                 "Download the new version and replace the "
+                                 "file manually."}), 400
+    try:
+        actual = updates.sha256_file(staged["path"])
+    except OSError as e:
+        return jsonify({"error": f"Could not read the downloaded update: {e}"}), 500
+    if staged.get("sha256") and actual != staged["sha256"]:
+        return jsonify({"error": "The downloaded update no longer matches its "
+                                 "checksum. Download it again."}), 400
+
+    try:
+        state_file, ready = updates.prepare_install(
+            staged["path"], staged.get("sha256") or actual, target, os.getpid())
+    except OSError as e:
+        return jsonify({"error": f"Could not prepare the update: {e}"}), 500
+
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0)
+    try:
+        proc = subprocess.Popen(
+            [staged["path"], "--finish-update", state_file],
+            cwd=os.path.dirname(staged["path"]) or None,
+            creationflags=flags, close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return jsonify({"error": f"Could not start the installer: {e}"}), 500
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if os.path.isfile(ready):
+            break
+        if proc.poll() is not None:
+            return jsonify({"error": "The installer stopped before it could "
+                                     "start. Try again, or use the release page."}), 500
+        time.sleep(0.2)
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return jsonify({"error": "The installer did not start in time. Try "
+                                 "again, or use the release page."}), 500
+
+    with _update_lock:
+        _update_dl["phase"] = "installing"
+    diagnostics.write(f"[Y2obi] installing {staged.get('version')} and restarting")
+    # The page calls Api.quit() after this response so the window closes
+    # cleanly. This is only a fallback for a page that never gets there: an
+    # abrupt exit leaves the onefile payload in %TEMP% until the next sweep.
+    t = threading.Timer(5.0, lambda: os._exit(0))
+    t.daemon = True
+    t.start()
+    return jsonify({"ok": True, "restarting": True})
 
 
 @app.route("/api/diagnostics")
@@ -1558,17 +2119,48 @@ def open_file(task_id):
     """
     with _lock:
         task = tasks.get(task_id)
-    path = task.get("path") if task else None
+    if not task:
+        return jsonify({"ok": False, "reason": "File not found"}), 404
+    path = task.get("transcript_path") if request.args.get("which") == "transcript" else task.get("path")
     if not path or not os.path.exists(path):
         return jsonify({"ok": False, "reason": "File not found"}), 404
 
-    import subprocess
     try:
-        if request.args.get("reveal"):
-            subprocess.Popen(_explorer_command(path),
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        else:
-            os.startfile(path)
+        _open_path(path, reveal=bool(request.args.get("reveal")))
+    except (AttributeError, OSError) as e:
+        return jsonify({"ok": False, "reason": str(e)}), 500
+    return jsonify({"ok": True})
+
+
+@app.route("/api/history")
+def history_list():
+    """The durable record of produced files, newest first."""
+    return jsonify({"items": history.all()})
+
+
+@app.route("/api/history", methods=["DELETE"])
+def history_clear():
+    history.clear()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/history/<entry_id>", methods=["DELETE"])
+def history_remove(entry_id):
+    return jsonify({"ok": history.remove(entry_id)})
+
+
+@app.route("/api/history/<entry_id>/open", methods=["POST"])
+def history_open(entry_id):
+    """Open or reveal a history entry. The path never comes from the client."""
+    entry = history.get(entry_id)
+    if not entry:
+        return jsonify({"ok": False, "reason": "History entry not found"}), 404
+    path = (entry.get("transcript_path") if request.args.get("which") == "transcript"
+            else entry.get("path"))
+    if not path or not os.path.exists(path):
+        return jsonify({"ok": False, "reason": "File not found"}), 404
+    try:
+        _open_path(path, reveal=bool(request.args.get("reveal")))
     except (AttributeError, OSError) as e:
         return jsonify({"ok": False, "reason": str(e)}), 500
     return jsonify({"ok": True})
@@ -1591,14 +2183,27 @@ def start_server(ffmpeg_path, static_dir, port=0):
     except Exception:
         pass
 
-    # Off the request path and off the startup path: a daemon thread that the
-    # UI later asks for a cached answer. The app behaves the same offline.
+    # Restore the last answer before the page asks for it. Without this, a
+    # launch inside the 24-hour window says "no update" even though one was
+    # found a moment earlier -- the bug that made the notice look broken.
     cfg = _config()
+    cleaned = updates.reconcile(cfg)
+    if cleaned is not None:
+        _save_config_patch({"update_state": cleaned})
+        cfg = _config()
+    updates.seed(cfg)
     if cfg.get("update_check", True):
+        # Off the request path and off the startup path: a daemon thread the
+        # UI later asks for a cached answer. The app behaves the same offline.
         updates.check_in_background(
             current=VERSION,
-            last_checked=cfg.get("update_checked_at", 0),
-            save_cb=lambda ts: _save_config_key("update_checked_at", ts))
+            last_checked=updates.checked_at(),
+            save_cb=_save_update_state)
+    # A window can stay open for days. The timer checks the toggle each cycle
+    # and `check` itself still refuses to touch GitHub inside 24 hours.
+    updates.start_periodic(
+        lambda: bool(_config().get("update_check", True)),
+        _save_update_state)
 
     import socket
     if port == 0:

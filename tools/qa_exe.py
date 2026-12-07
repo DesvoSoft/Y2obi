@@ -281,6 +281,16 @@ def main():
         check("a timestamp interval round-trips", cfg2.get("ts_interval") == 120)
         status, _ = app.api("/api/config", "POST", {"ts_interval": 7})
         check("an interval nobody offered is refused", status == 400, f"got {status}")
+        check("config carries the download preferences",
+              isinstance(cfg, dict) and cfg.get("connections") == 4
+              and cfg.get("mp3_tags") is True and cfg.get("also_transcribe") is False,
+              f"{cfg.get('connections')}/{cfg.get('mp3_tags')}/{cfg.get('also_transcribe')}")
+        status, _ = app.api("/api/config", "POST", {"connections": 8, "mp3_tags": False})
+        _, cfg_dl = app.api("/api/config")
+        check("the download preferences round-trip",
+              cfg_dl.get("connections") == 8 and cfg_dl.get("mp3_tags") is False,
+              f"{status} {cfg_dl.get('connections')}/{cfg_dl.get('mp3_tags')}")
+        app.api("/api/config", "POST", {"connections": 4, "mp3_tags": True})
 
         print("\n-- bundled binaries --")
         status, models = app.api("/api/transcribe/models")
@@ -338,6 +348,37 @@ def main():
             produced = os.listdir(out) if os.path.isdir(out) else []
             check("the output file exists", any(f.endswith(".mp3") for f in produced),
                   ", ".join(produced) or "nothing written")
+
+        print("\n-- history --")
+        items = []
+        for _ in range(20):
+            status, hist = app.api("/api/history")
+            items = hist.get("items", []) if isinstance(hist, dict) else []
+            if items:
+                break
+            time.sleep(0.1)
+        entry = next((e for e in items if e.get("format") == "mp3"), None)
+        check("the finished job is in History", status == 200 and entry is not None,
+              f"{len(items)} entries")
+        if entry:
+            check("the entry names a real file",
+                  os.path.isfile(entry.get("path") or ""), entry.get("path") or "")
+            status, removed = app.api(f"/api/history/{entry['id']}", "DELETE")
+            check("removing an entry leaves the file alone",
+                  status == 200 and removed.get("ok")
+                  and os.path.isfile(entry.get("path") or ""))
+        status, cleared = app.api("/api/history", "DELETE")
+        check("History can be cleared", status == 200 and cleared.get("ok")
+              and app.api("/api/history")[1].get("items") == [])
+
+        # Force one page request that carries the token in the query string.
+        # The window does the same, but WebView2's first paint can happen after
+        # the rest of this gate; the scrub assertion should not be a race.
+        try:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{app.port}/?t={app.token}", timeout=10).read()
+        except OSError:
+            pass
 
         print("\n-- the log --")
         log = os.path.join(app.log_dir, "y2obi.log")

@@ -539,6 +539,392 @@ class ReapTasks(unittest.TestCase):
         self.assertIn("live", srv.tasks)
 
 
+class NewSettings(unittest.TestCase):
+    def setUp(self):
+        self.c = srv.app.test_client()
+        self._saved = srv._session_token
+        srv._session_token = None
+        try:
+            os.unlink(srv.CONFIG_PATH)
+        except OSError:
+            pass
+
+    def tearDown(self):
+        srv._session_token = self._saved
+        try:
+            os.unlink(srv.CONFIG_PATH)
+        except OSError:
+            pass
+
+    def test_connections_round_trip_and_reject_junk(self):
+        self.assertEqual(self.c.get("/api/config").get_json()["connections"], 4)
+        self.assertEqual(self.c.post("/api/config", json={"connections": 8}).status_code, 200)
+        self.assertEqual(self.c.get("/api/config").get_json()["connections"], 8)
+        self.assertEqual(self.c.post("/api/config", json={"connections": 3}).status_code, 400)
+        self.assertEqual(self.c.post("/api/config", json={"connections": "x"}).status_code, 400)
+
+    def test_mp3_tags_round_trip_and_reject_junk(self):
+        self.assertTrue(self.c.get("/api/config").get_json()["mp3_tags"])
+        self.c.post("/api/config", json={"mp3_tags": False})
+        self.assertFalse(self.c.get("/api/config").get_json()["mp3_tags"])
+        self.assertEqual(self.c.post("/api/config", json={"mp3_tags": "no"}).status_code, 400)
+
+    def test_make_dl_passes_the_connection_setting(self):
+        self.c.post("/api/config", json={"connections": 8})
+        with mock.patch.object(srv, "Downloader") as ctor, \
+             mock.patch.object(srv, "has_session_cookies", return_value=False):
+            srv._make_dl()
+        self.assertEqual(ctor.call_args.kwargs["connections"], 8)
+
+
+class CombinedDownload(unittest.TestCase):
+    def setUp(self):
+        self.c = srv.app.test_client()
+        self._saved = srv._session_token
+        srv._session_token = None
+        srv.tasks.clear()
+        srv.history.clear()
+        self.folder = tempfile.mkdtemp(prefix="y2obi_combined_")
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    def tearDown(self):
+        srv._session_token = self._saved
+        srv.tasks.clear()
+        srv.history.clear()
+
+    def test_also_transcribe_needs_a_whisper_engine(self):
+        with mock.patch.object(srv, "get_whisper_cli", return_value=None):
+            r = self.c.post("/api/download", json={
+                "url": "https://youtu.be/aaaaaaaaaaa", "format": "mp4",
+                "also_transcribe": True})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("transcription", r.get_json()["error"].lower())
+
+    def _seed_task(self, task_id="combo", fmt="mp4"):
+        srv.tasks[task_id] = {
+            "percent": 0, "speed": 0, "eta": 0, "rate": None,
+            "status": "Starting...", "done": False, "cancelled": False,
+            "path": None, "kind": "media", "title": "A video",
+            "url": "https://youtu.be/aaaaaaaaaaa", "source_path": None,
+            "format": fmt, "quality": "Best", "kind_history": "youtube",
+            "also_transcribe": True, "transcript_path": None,
+            "transcript_error": None, "_dl": None, "_tr": None, "_cv": None,
+        }
+
+    def test_success_keeps_the_media_and_records_the_transcript(self):
+        media = os.path.join(self.folder, "A video.mp4")
+        with open(media, "wb") as f:
+            f.write(b"media")
+        calls = {}
+
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                self.status = status
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                if self.status:
+                    self.status("Downloading...")
+                return media
+
+        def fake_transcribe(task_id, src, model, lang, is_file=False, opts=None,
+                            clip=None, progress_base=0, progress_span=100,
+                            primary_path=None, record=True):
+            calls.update(src=src, is_file=is_file, model=model, lang=lang,
+                         progress_base=progress_base, progress_span=progress_span,
+                         primary_path=primary_path, record=record)
+            txt = os.path.join(self.folder, "A video.txt")
+            with open(txt, "w", encoding="utf-8") as f:
+                f.write("hello")
+            srv._set(task_id, path=primary_path, done=True,
+                     percent=progress_base + progress_span, status="Complete",
+                     transcript_path=txt, _done_at=time.time())
+
+        self._seed_task()
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()), \
+             mock.patch.object(srv, "_run_transcribe", side_effect=fake_transcribe):
+            srv._run_media_then_transcribe("combo", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+
+        self.assertEqual(calls["src"], media)
+        self.assertTrue(calls["is_file"])
+        self.assertEqual(calls["progress_base"], 55)
+        self.assertEqual(calls["progress_span"], 45)
+        self.assertEqual(calls["primary_path"], media)
+        self.assertFalse(calls["record"])
+
+        task = srv.tasks["combo"]
+        self.assertTrue(task["done"])
+        self.assertEqual(task["path"], media)
+        self.assertIsNone(task.get("error"))
+
+        items = srv.history.all()
+        self.assertEqual(len(items), 1)
+        entry = items[0]
+        self.assertEqual(entry["path"], media)
+        self.assertEqual(entry["transcript_path"], os.path.join(self.folder, "A video.txt"))
+        self.assertEqual(entry["status"], "done")
+        self.assertEqual(entry["kind"], "youtube")
+
+        body = self.c.get("/api/progress/combo").get_json()
+        self.assertEqual(body["filename"], "A video.mp4")
+        self.assertEqual(body["transcript_filename"], "A video.txt")
+        self.assertIn("which=transcript", body["transcript_url"])
+
+    def test_an_existing_media_file_is_still_transcribed_and_recorded(self):
+        # Downloader reports `already_downloaded` and returns the path that is
+        # already on disk. The combined job must use it instead of treating the
+        # skip as a finished job with no transcript.
+        media = os.path.join(self.folder, "Already here.mp4")
+        with open(media, "wb") as f:
+            f.write(b"media")
+
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                self.status = status
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                self.status("__already_exists__")
+                return media
+
+        def fake_transcribe(task_id, src, model, lang, is_file=False, opts=None,
+                            clip=None, progress_base=0, progress_span=100,
+                            primary_path=None, record=True):
+            txt = os.path.join(self.folder, "Already here.txt")
+            with open(txt, "w", encoding="utf-8") as f:
+                f.write("hello")
+            srv._set(task_id, path=primary_path, done=True, status="Complete",
+                     transcript_path=txt, _done_at=time.time())
+
+        self._seed_task("existing")
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()), \
+             mock.patch.object(srv, "_run_transcribe", side_effect=fake_transcribe):
+            srv._run_media_then_transcribe("existing", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+
+        task = srv.tasks["existing"]
+        self.assertFalse(task.get("already_exists"))
+        self.assertTrue(task["done"])
+        self.assertEqual(task["transcript_path"], os.path.join(self.folder, "Already here.txt"))
+        items = srv.history.all()
+        self.assertEqual(len(items), 1, "an already-downloaded file must reach History")
+        self.assertEqual(items[0]["path"], media)
+        self.assertTrue(items[0]["transcript_path"])
+
+    def test_a_failed_download_records_nothing(self):
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                pass
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                raise srv.DownloadError("No file - download did not produce output")
+
+        self._seed_task("boom")
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()), \
+             mock.patch.object(srv, "_run_transcribe") as transcribe:
+            srv._run_media_then_transcribe("boom", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+
+        transcribe.assert_not_called()
+        task = srv.tasks["boom"]
+        self.assertTrue(task["done"])
+        self.assertIn("did not produce output", task["error"])
+        self.assertEqual(srv.history.all(), [])
+
+    def test_a_blocked_download_carries_the_sign_in_flag(self):
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                pass
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                raise srv.AuthRequired("Sign in to confirm you're not a bot")
+
+        self._seed_task("blocked")
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()), \
+             mock.patch.object(srv, "_refresh_cookies", return_value=False):
+            srv._run_media_then_transcribe("blocked", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+        self.assertTrue(srv.tasks["blocked"]["needs_cookies"])
+
+    def test_cancel_during_the_transcript_keeps_the_media(self):
+        media = os.path.join(self.folder, "kept.mp4")
+        with open(media, "wb") as f:
+            f.write(b"media")
+
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                pass
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                return media
+
+        def fake_transcribe(task_id, src, model, lang, is_file=False, opts=None,
+                            clip=None, progress_base=0, progress_span=100,
+                            primary_path=None, record=True):
+            srv._set(task_id, path=primary_path, cancelled=True,
+                     transcript_error="Cancelled", done=True,
+                     status="Video saved; transcript cancelled", _done_at=time.time())
+
+        self._seed_task("half")
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()), \
+             mock.patch.object(srv, "_run_transcribe", side_effect=fake_transcribe):
+            srv._run_media_then_transcribe("half", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+        task = srv.tasks["half"]
+        self.assertEqual(task["path"], media)
+        self.assertTrue(task["cancelled"])
+        items = srv.history.all()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "cancelled")
+        self.assertEqual(items[0]["path"], media)
+
+    def test_cancel_during_the_download_leaves_no_history(self):
+        media = os.path.join(self.folder, "part.mp4")
+
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                pass
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                raise srv.DownloadError("Cancelled")
+
+        self._seed_task("cancel")
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()):
+            srv._run_media_then_transcribe("cancel", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+        task = srv.tasks["cancel"]
+        self.assertTrue(task["cancelled"])
+        self.assertEqual(srv.history.all(), [])
+
+    def test_a_failed_transcript_keeps_the_media_and_names_the_error(self):
+        media = os.path.join(self.folder, "video.mp4")
+        with open(media, "wb") as f:
+            f.write(b"media")
+
+        class _FakeDl:
+            downgrade = None
+
+            def set_callbacks(self, progress=None, status=None):
+                pass
+
+            def download_mp4(self, url, out_dir, quality, clip=None):
+                return media
+
+        def fake_transcribe(task_id, src, model, lang, is_file=False, opts=None,
+                            clip=None, progress_base=0, progress_span=100,
+                            primary_path=None, record=True):
+            srv._set(task_id, path=primary_path, transcript_error="whisper crashed",
+                     status="Video saved; transcript failed", done=True,
+                     _done_at=time.time())
+
+        self._seed_task("noisy")
+        with mock.patch.object(srv, "_make_dl", return_value=_FakeDl()), \
+             mock.patch.object(srv, "_run_transcribe", side_effect=fake_transcribe):
+            srv._run_media_then_transcribe("noisy", "https://youtu.be/aaaaaaaaaaa",
+                                           "mp4", "Best", None, "small", "auto",
+                                           {}, True)
+        task = srv.tasks["noisy"]
+        self.assertEqual(task["path"], media)
+        self.assertEqual(task["transcript_error"], "whisper crashed")
+        items = srv.history.all()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "error")
+        self.assertEqual(items[0]["error"], "whisper crashed")
+
+
+class HistoryRoutes(unittest.TestCase):
+    def setUp(self):
+        self.c = srv.app.test_client()
+        self._saved = srv._session_token
+        srv._session_token = None
+        srv.history.clear()
+        self.folder = tempfile.mkdtemp(prefix="y2obi_histroute_")
+
+    def tearDown(self):
+        srv._session_token = self._saved
+        srv.history.clear()
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def _entry(self, transcript=False):
+        media = os.path.join(self.folder, "video.mp4")
+        with open(media, "wb") as f:
+            f.write(b"video")
+        entry = {"title": "one", "path": media, "format": "mp4", "kind": "youtube"}
+        if transcript:
+            sub = os.path.join(self.folder, "video.txt")
+            with open(sub, "w", encoding="utf-8") as f:
+                f.write("hello")
+            entry["transcript_path"] = sub
+        return srv.history.add(entry)
+
+    def test_list_and_clear(self):
+        self._entry()
+        body = self.c.get("/api/history").get_json()
+        self.assertEqual(len(body["items"]), 1)
+        self.assertEqual(self.c.delete("/api/history").status_code, 200)
+        self.assertEqual(self.c.get("/api/history").get_json()["items"], [])
+
+    def test_remove_one(self):
+        entry = self._entry()
+        self.assertEqual(self.c.delete(f"/api/history/{entry['id']}").status_code, 200)
+        self.assertEqual(self.c.get("/api/history").get_json()["items"], [])
+
+    def test_open_uses_the_transcript_path(self):
+        entry = self._entry(transcript=True)
+        with mock.patch.object(srv, "_open_path") as opener:
+            r = self.c.post(f"/api/history/{entry['id']}/open?which=transcript")
+        self.assertEqual(r.status_code, 200)
+        opener.assert_called_once_with(entry["transcript_path"], reveal=False)
+
+    def test_open_unknown_is_404(self):
+        self.assertEqual(self.c.post("/api/history/nope/open").status_code, 404)
+
+    def test_a_task_progress_exposes_its_transcript(self):
+        entry = self._entry(transcript=True)
+        task_id = "histtask"
+        srv.tasks[task_id] = {
+            "percent": 100, "speed": 0, "eta": 0, "rate": None, "status": "Complete",
+            "done": True, "cancelled": False, "error": None,
+            "path": entry["path"], "transcript_path": entry["transcript_path"],
+        }
+        try:
+            body = self.c.get(f"/api/progress/{task_id}").get_json()
+            self.assertEqual(body["transcript_filename"], "video.txt")
+            self.assertTrue(body["transcript_url"].endswith("?which=transcript"))
+        finally:
+            srv.tasks.pop(task_id, None)
+
+    def test_open_file_can_target_the_transcript(self):
+        entry = self._entry(transcript=True)
+        task_id = "histtask2"
+        srv.tasks[task_id] = {"path": entry["path"],
+                              "transcript_path": entry["transcript_path"]}
+        try:
+            with mock.patch.object(srv, "_open_path") as opener:
+                r = self.c.post(f"/api/open_file/{task_id}?which=transcript")
+            self.assertEqual(r.status_code, 200)
+            opener.assert_called_once_with(entry["transcript_path"], reveal=False)
+        finally:
+            srv.tasks.pop(task_id, None)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -4,9 +4,11 @@ Run: python -m unittest discover tests
 """
 import http.cookiejar
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -130,6 +132,54 @@ class PlayerClients(unittest.TestCase):
         self.assertIn(d._pp_hook, opts["postprocessor_hooks"])
 
 
+class TaggedMp3Cleanup(unittest.TestCase):
+    """A failed/cancelled tagged MP3 must not leave its cover in Downloads."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="y2obi_mp3_")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def _touch(self, name):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        return path
+
+    def test_a_failed_download_removes_the_new_cover_and_keeps_the_old_one(self):
+        old = self._touch("already-there.webp")
+        d = dl.Downloader("ffmpeg")
+
+        def fail(url, template, opts):
+            self._touch("A2O LITE.webp")
+            self._touch("A2O LITE.mp3")
+            raise dl.yt_dlp.utils.DownloadError("HTTP Error 403")
+
+        with mock.patch.object(d, "_run_download", side_effect=fail):
+            with self.assertRaises(dl.yt_dlp.utils.DownloadError):
+                d.download_mp3("https://youtu.be/x", self.dir, tags=True)
+
+        self.assertTrue(os.path.exists(old), "a cover from before the job was deleted")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "A2O LITE.webp")))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "A2O LITE.mp3")),
+                        "the cover cleanup must not touch the audio")
+
+    def test_a_successful_job_does_not_leave_a_stray_cover(self):
+        d = dl.Downloader("ffmpeg")
+        audio = os.path.join(self.dir, "video.mp3")
+
+        def ok(url, template, opts):
+            self._touch("video.webp")
+            with open(audio, "wb") as f:
+                f.write(b"audio")
+            return audio
+
+        with mock.patch.object(d, "_run_download", side_effect=ok):
+            self.assertEqual(d.download_mp3("https://youtu.be/x", self.dir, tags=True), audio)
+
+        self.assertTrue(os.path.exists(audio))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "video.webp")))
+
+
 class CookieApplication(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="y2obi_t_")
@@ -184,15 +234,15 @@ class SessionLadder(unittest.TestCase):
         d = dl.Downloader("ffmpeg", cookies=self.jar)
         opts = d._base_opts("%(title)s.%(ext)s")
         self.assertIn("cookiefile", opts)
-        d._rung_opts(opts, ["android_vr"], False)
+        d._rung_opts(opts, ["visionos"], False)
         self.assertNotIn("cookiefile", opts)
-        d._rung_opts(opts, ["web_safari"], True)
+        d._rung_opts(opts, ["tv_samsung"], True)
         self.assertEqual(opts["cookiefile"], self.jar)
 
     def test_deno_is_handed_to_yt_dlp(self):
-        opts = dl.Downloader("ffmpeg", deno=r"C:\x\deno.exe")._rung_opts({}, ["web"], False)
+        opts = dl.Downloader("ffmpeg", deno=r"C:\x\deno.exe")._rung_opts({}, ["visionos"], False)
         self.assertEqual(opts["js_runtimes"], {"deno": {"path": r"C:\x\deno.exe"}})
-        self.assertNotIn("js_runtimes", dl.Downloader("ffmpeg")._rung_opts({}, ["web"], False))
+        self.assertNotIn("js_runtimes", dl.Downloader("ffmpeg")._rung_opts({}, ["visionos"], False))
 
 
 class CancelPropagation(unittest.TestCase):
@@ -365,6 +415,39 @@ class ResolvePath(unittest.TestCase):
 
     def test_no_info(self):
         self.assertIsNone(dl.Downloader("ffmpeg")._resolve_path(None, None, "t"))
+
+
+class Connections(unittest.TestCase):
+    def test_connections_default_to_four(self):
+        self.assertEqual(dl.Downloader().connections, 4)
+
+    def test_connections_are_clamped(self):
+        self.assertEqual(dl.Downloader(connections=0).connections, 1)
+        self.assertEqual(dl.Downloader(connections=99).connections, 8)
+        self.assertEqual(dl.Downloader(connections="nonsense").connections, 4)
+
+    def test_base_options_carry_the_connection_count(self):
+        d = dl.Downloader(connections=8)
+        self.assertEqual(d._base_opts("x.%(ext)s")["concurrent_fragment_downloads"], 8)
+
+
+class Mp3Tags(unittest.TestCase):
+    def test_tags_add_metadata_and_cover_postprocessors(self):
+        d = dl.Downloader()
+        with mock.patch.object(d, "_run_download", return_value="x") as run:
+            d.download_mp3("u", "out")
+        opts = run.call_args.args[2]
+        keys = [pp["key"] for pp in opts["postprocessors"]]
+        self.assertEqual(keys, ["FFmpegExtractAudio", "FFmpegMetadata", "EmbedThumbnail"])
+        self.assertTrue(opts["writethumbnail"])
+
+    def test_tags_can_be_turned_off(self):
+        d = dl.Downloader()
+        with mock.patch.object(d, "_run_download", return_value="x") as run:
+            d.download_mp3("u", "out", tags=False)
+        opts = run.call_args.args[2]
+        self.assertEqual([p["key"] for p in opts["postprocessors"]], ["FFmpegExtractAudio"])
+        self.assertNotIn("writethumbnail", opts)
 
 
 if __name__ == "__main__":
