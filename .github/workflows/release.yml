@@ -207,6 +207,7 @@ jobs:
       # afterwards. A body_path replaces `body` entirely, so the SmartScreen
       # warning lives in that file too.
       - name: The release notes are for this tag
+        id: notes
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
@@ -217,11 +218,17 @@ jobs:
           if ($notes -notmatch [regex]::Escape("Y2obi $tag")) {
             throw "RELEASE_NOTES.md does not mention Y2obi $tag; update it before tagging"
           }
+          # The first heading is also the release title, so the page, the tag and
+          # the dialog cannot disagree about what this version is called.
+          $title = ($notes -split "`n")[0].Trim().TrimStart('#').Trim()
+          if (-not $title) { throw "RELEASE_NOTES.md has no heading to use as the title" }
+          "name=$title" >> $env:GITHUB_OUTPUT
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ steps.notes.outputs.name }}
           files: |
             Y2obi-win.zip
             dist/Y2obi.exe

@@ -1,4 +1,4 @@
-# Y2obi 1.8.0
+# Y2obi 1.8.0 — it updates itself now
 
 The updater is the headline: from this version on, Y2obi keeps itself current.
 Around it, this release adds everything a download needs once it exists — a
